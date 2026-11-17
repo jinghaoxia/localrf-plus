@@ -1,0 +1,189 @@
+#include "tracking/core.hpp"
+
+#include <Eigen/LU>
+#include <opencv2/imgcodecs.hpp>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+
+namespace {
+using namespace tracking;
+void check(bool condition,const char* message) {
+    if(!condition) throw std::runtime_error(message);
+}
+void near(double actual,double expected,double tolerance,const char* message) {
+    check(std::abs(actual-expected)<=tolerance,message);
+}
+template<class Callable> void throws(Callable call,const char* message) {
+    bool rejected=false;
+    try {call();} catch(const std::exception&) {rejected=true;}
+    check(rejected,message);
+}
+struct TemporaryDirectory {
+    std::filesystem::path path=std::filesystem::temp_directory_path()/
+        ("tracking_frontend_test_"+std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
+    TemporaryDirectory() {std::filesystem::create_directories(path);}
+    ~TemporaryDirectory() {std::error_code error;std::filesystem::remove_all(path,error);}
+};
+void text(const std::filesystem::path& path,const std::string& contents) {
+    std::ofstream out(path);out<<contents;
+    check(static_cast<bool>(out),"test file creation failed");
+}
+const std::string pcd_header="VERSION .7\nFIELDS intensity z y x\nSIZE 4 4 4 4\nTYPE F F F F\nCOUNT 1 1 1 1\nWIDTH 3\nHEIGHT 1\nVIEWPOINT 900 800 700 0 0 0 1\nPOINTS 3\n";
+void test_pcd(const std::filesystem::path& root) {
+    text(root/"ascii.pcd",pcd_header+"DATA ascii\n10 3 2 1\n11 nan 4 5\n12 6 5 4\n");
+    auto points=read_pcd(root/"ascii.pcd");
+    check(points.size()==2 && points[0].id==0 && points[1].id==2,"ASCII must preserve raw record IDs after NaN filtering");
+    check(points[0].xyz.isApprox(Eigen::Vector3d(1,2,3)),"ASCII must respect XYZ field offsets and ignore VIEWPOINT");
+    {
+        std::ofstream out(root/"binary.pcd",std::ios::binary);
+        out<<pcd_header<<"DATA binary\n";
+        const float values[12]={10,3,2,1,11,std::numeric_limits<float>::quiet_NaN(),4,5,12,6,5,4};
+        out.write(reinterpret_cast<const char*>(values),sizeof(values));
+    }
+    const auto binary=read_pcd(root/"binary.pcd");
+    check(binary.size()==2 && binary[1].id==2 && binary[1].xyz.isApprox(points[1].xyz),"binary decoding must match ASCII and keep source IDs");
+    text(root/"truncated.pcd",pcd_header+"DATA ascii\n10 3 2 1\n");
+    throws([&]{read_pcd(root/"truncated.pcd");},"truncated PCD must fail");
+}
+void test_dataset(const std::filesystem::path& root) {
+    std::filesystem::create_directories(root/"meta");
+    std::filesystem::create_directories(root/"images");
+    std::filesystem::create_directories(root/"pcd");
+    text(root/"meta/calib.yaml",R"(left_camera:
+  width: 320
+  height: 200
+  K: [[200, 0, 159], [0, 210, 99], [0, 0, 1]]
+  D: [0, 0, 0, 0, 0]
+camera_to_body:
+  T_body_cam: [[1, 0, 0, 0.2], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+lidar_to_body:
+  T_body_lidar: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+time:
+  origin_utc_us: 1000000
+pcd_indexing: output_index
+source_world_anchor: {untrusted_pose: [nan, nan, nan]}
+)");
+    const std::string header="output_index,camera_index,lidar_index,camera_utc_us,lidar_utc_us,lidar_minus_camera_us\n";
+    const std::string first="0,10,20,1093057,1000000,-93057\n";
+    const std::string second="1,11,21,1593057,1500000,-93057\n";
+    text(root/"meta/pairs.csv",header+first+second);
+    for(const auto* name:{"00000","00001"}) {
+        cv::imwrite((root/"images"/(std::string(name)+".png")).string(),cv::Mat(200,320,CV_8U,cv::Scalar(127)));
+        text(root/"pcd"/(std::string(name)+".pcd"),pcd_header+"DATA ascii\n10 3 2 1\n11 5 4 3\n12 6 5 4\n");
+    }
+    const auto data=load_dataset(root,2);
+    check(data.pairs.size()==2 && data.full_count==2,"dataset pair count");
+    near(data.calibration.K(0,0),400,1e-12,"horizontal intrinsic scale");
+    near(data.calibration.K(1,1),420,1e-12,"independent vertical focal length");
+    near(data.calibration.K(0,2),318.5,1e-12,"OpenCV half-pixel resize convention");
+    near(data.calibration.K(1,2),198.5,1e-12,"OpenCV vertical pixel center");
+    near(data.calibration.body_camera.translation().x(),.2,1e-12,"static extrinsic translation");
+    const auto packet=data.read(0);
+    check(packet.image.cols==640 && packet.image.rows==400 && packet.points[0].xyz.isApprox(Eigen::Vector3d(1,2,3)),"packet reads resized image and raw sensor XYZ");
+    write_tum(root/"trajectory.tum",data,{Pose(),Pose(gtsam::Rot3(),Eigen::Vector3d(1,2,3))});
+    std::ifstream tum(root/"trajectory.tum");double stamp,tx,ty,tz,qx,qy,qz,qw;
+    tum>>stamp>>tx>>ty>>tz>>qx>>qy>>qz>>qw;
+    near(stamp,.093057,1e-9,"TUM preserves integer-origin camera time");
+    near(tx,0,1e-12,"TUM ignores source-world anchor");near(qw,1,1e-12,"TUM quaternion xyzw");
+    tum>>stamp>>tx>>ty>>tz>>qx>>qy>>qz>>qw;
+    near(tz,3,1e-12,"TUM preserves metric body translation");
+    throws([&]{write_tum(root/"trajectory.tum",data,{Pose()});},"TUM must not overwrite existing runs");
+    text(root/"meta/pairs.csv",header+first+second+"2,12,22,1593057,2000000,406943\n");
+    throws([&]{load_dataset(root,2);},"invalid full pair table must fail even outside selected prefix");
+    text(root/"meta/pairs.csv",header+first+"1,11,21,1593057,1500000,-93056\n");
+    throws([&]{load_dataset(root,2);},"integer timestamp difference must match exactly");
+    text(root/"meta/pairs.csv",header+first+second);
+    const auto front=build_frontend(data,Options());
+    check(front.initialized[0] && !front.initialized[1] && front.pnp_inliers[1]==0,
+          "textureless input must explicitly report metric initialization failure");
+    check(front.reason=="metric_initialization_failed_at_1","initialization failure reason");
+}
+Dataset synthetic_data() {
+    Dataset data;data.calibration.K<<100,0,320,0,120,200,0,0,1;
+    data.calibration.image_width=640;data.calibration.image_height=400;
+    data.pairs={{0,1000000,1000000},{1,1500000,1500000},{2,2000000,2000000}};
+    return data;
+}
+Packet surface(const Calibration& c,double center_z=3.) {
+    Packet packet;
+    const Eigen::Vector2d pixels[]={{320,200},{323,200},{317,200},{320,203},{320,197}};
+    for(std::size_t i=0;i<5;++i) {
+        const Eigen::Vector3d ray=c.K.inverse()*Eigen::Vector3d(pixels[i].x(),pixels[i].y(),1.);
+        packet.points.push_back({2*i,ray*center_z});
+    }
+    // Pool B deliberately conflicts at exactly the same projected pixel.
+    packet.points.push_back({1,Eigen::Vector3d(0,0,1.)});
+    return packet;
+}
+void test_association() {
+    auto data=synthetic_data();Options options;
+    std::vector<Pose> poses(3);
+    std::vector<Packet> packets(3,surface(data.calibration));
+    const std::vector<Eigen::Vector2d> pixels={{320,200},{320,200},{500,100}};
+    auto ranges=associate_ranges(data,packets,poses,0,pixels,0,3,options);
+    check(ranges[0].has_value() && !ranges[1] && !ranges[2],"raw ID must have unique narrow-radius owner");
+    check(ranges[0]->raw_id==0 && ranges[0]->neighbors==5,"pool B must not enter selection or uncertainty statistics");
+    near(ranges[0]->range,3.,1e-12,"range is original radial measurement");
+    check(ranges[0]->sigma>=options.range_floor,"range uncertainty floor");
+    check(range_domain_valid(*ranges[0],poses,data.calibration,options),"valid range domain");
+    packets[0].points[1].xyz*=1.2;
+    check(!associate_ranges(data,packets,poses,0,{{320,200}},0,3,options)[0],"radial foreground/background jump must reject");
+    packets[0]=surface(data.calibration);
+    packets[0].points.erase(packets[0].points.begin()+2,packets[0].points.end());
+    check(!associate_ranges(data,packets,poses,0,{{320,200}},0,3,options)[0],"two echoes cannot establish stable local support");
+    packets[0]=surface(data.calibration);
+    data.pairs[0].lidar_us=1250000;
+    ranges=associate_ranges(data,packets,poses,0,{{320,200}},0,3,options);
+    check(ranges[0].has_value() && ranges[0]->support.a==0 && ranges[0]->support.b==1,
+          "scan association must carry its real interpolation support");
+    auto moved=poses;moved[1]=Pose(gtsam::Rot3(),Eigen::Vector3d(.2,0,0));
+    check(!range_domain_valid(*ranges[0],moved,data.calibration,options),"trial geometry leaving the raw echo's pixel domain must reject");
+    data.pairs[0].lidar_us=3000000;
+    check(!associate_ranges(data,packets,poses,0,{{320,200}},0,3,options)[0],"unsupported future scan must not be clamped to endpoint");
+}
+void test_landmarks() {
+    const auto data=synthetic_data();Options options;Frontend front;
+    front.packets={surface(data.calibration),Packet(),Packet()};
+    const std::vector<Pose> poses={Pose(),Pose(gtsam::Rot3(),Eigen::Vector3d(.1,0,0)),
+        Pose(gtsam::Rot3(),Eigen::Vector3d(.2,0,0))};
+    const Eigen::Vector3d points[]={Eigen::Vector3d(0,0,3),Eigen::Vector3d(2,1,4)};
+    for(std::size_t id=0;id<2;++id) {
+        Track track;track.id=id;
+        for(int frame=0;frame<3;++frame)
+            track.pixels.push_back({frame,project(poses[frame].transformTo(points[id]),data.calibration.K)});
+        front.tracks.push_back(track);
+    }
+    auto landmarks=make_landmarks(data,front,poses,0,3,options);
+    check(landmarks.size()==2,"triangulatable pure visual landmarks must survive outside LiDAR coverage");
+    bool found_range=false,found_visual=false;
+    for(const auto& landmark:landmarks) {
+        check(landmark.point.isApprox(points[landmark.id],1e-7),"ray sphere and pure visual triangulation must preserve metric coordinates");
+        if(landmark.id==0) found_range=landmark.range.has_value();
+        if(landmark.id==1) found_visual=!landmark.range.has_value();
+    }
+    check(found_range && found_visual,"landmark range provenance");
+    const auto clipped=make_landmarks(data,front,poses,1,3,options);
+    check(clipped.size()==2,"active-window clipping preserves pure visual tracks");
+    for(const auto& landmark:clipped)
+        check(!landmark.range && landmark.pixels.front().frame==1,"old observations and ranges must not leak into active window");
+    const std::vector<Pose> static_poses(3);
+    Frontend zero_parallax;zero_parallax.packets.resize(3);
+    zero_parallax.tracks={{0,{{0,Eigen::Vector2d(400,220)},{1,Eigen::Vector2d(400,220)}}}};
+    check(make_landmarks(data,zero_parallax,static_poses,0,3,options).empty(),"zero-parallax visual tracks must not invent a metric point");
+}
+} // namespace
+int main() {
+    try {
+        TemporaryDirectory temporary;
+        test_pcd(temporary.path);test_dataset(temporary.path);test_association();test_landmarks();
+        std::cout<<"frontend and data tests passed\n";
+        return 0;
+    } catch(const std::exception& error) {
+        std::cerr<<"frontend test failed: "<<error.what()<<'\n';return 1;
+    }
+}

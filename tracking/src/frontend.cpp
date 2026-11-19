@@ -106,8 +106,10 @@ std::vector<std::optional<RangeObservation>> associate_ranges(
     const Pose world_lidar=timed_pose(poses,*support).compose(c.body_lidar);
     const Pose camera_lidar=poses.at(frame).compose(c.body_camera).inverse().compose(world_lidar);
     std::vector<Projected> projected;
-    for(const auto& point:packets.at(frame).points) {
+    const auto& packet=packets.at(frame);
+    for(const auto& point:packet.points) {
         if(point.id%2!=0 || !point.xyz.allFinite() || point.xyz.norm()<.5 || point.xyz.norm()>45.) continue;
+        if(std::binary_search(packet.pnp_excluded_ids.begin(),packet.pnp_excluded_ids.end(),point.id)) continue;
         const auto camera_point=camera_lidar.transformFrom(point.xyz);
         if(camera_point.z()<=.2) continue;
         const auto uv=project(camera_point,c.K);
@@ -255,6 +257,10 @@ Frontend build_frontend(const Dataset& data,const Options& options,bool capture_
     };
     for(std::size_t frame=0;frame<count;++frame) {
         front.packets.push_back(data.read(frame));
+        if(options.pnp_guide_car_filter) {
+            auto& packet=front.packets.back();
+            packet.pnp_excluded_ids=guide_car_returns(packet.points,data.calibration.body_lidar);
+        }
         if(frame==0) {append_corners(0);continue;}
         const double dt=static_cast<double>(data.pairs[frame].camera_us-data.pairs[frame-1].camera_us)/1e6;
         front.initial[frame]=front.initial[frame-1];

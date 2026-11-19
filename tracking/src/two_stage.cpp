@@ -13,12 +13,44 @@
 #include <set>
 
 namespace tracking {
+namespace scan_yaw {
+bool heading(const gtsam::Rot3 &previous, const gtsam::Rot3 &current,
+             double &yaw, Eigen::Vector3d &jacobian) {
+    const Eigen::Vector3d x = previous.between(current).matrix().col(0);
+    const double horizontal = x.head<2>().squaredNorm();
+    if (horizontal < 1e-8)
+        return false;
+    yaw = std::atan2(x.y(), x.x());
+    jacobian = previous * Eigen::Vector3d(-x.x()*x.z()/horizontal, -x.y()*x.z()/horizontal, 1.);
+    return true;
+}
+double conditional_ratio(const Mat6 &scan_h, const Eigen::Vector3d &yaw_jacobian,
+                         const gtsam::Rot3 &previous, double &reference) {
+    const Eigen::Matrix<double,3,2> axes = previous.matrix().leftCols<2>();
+    reference = .5 * (axes.transpose() * scan_h.topLeftCorner<3,3>() * axes).trace();
+    const Eigen::SelfAdjointEigenSolver<Mat6> eig(scan_h);
+    if (!(reference > 0.) || eig.info() != Eigen::Success)
+        return NAN;
+    // Minimize d' H d subject to J_yaw d = 1, allowing all other DOFs to move.
+    const Vec6 projected = eig.eigenvectors().topRows<3>().transpose() * yaw_jacobian;
+    const double cutoff = 1e-10 * eig.eigenvalues().maxCoeff();
+    double compliance = 0.;
+    for (int i = 0; i < 6; ++i) {
+        if (eig.eigenvalues()[i] > cutoff)
+            compliance += projected[i] * projected[i] / eig.eigenvalues()[i];
+        else if (std::abs(projected[i]) > 1e-8)
+            return 0.;
+    }
+    return 1. / (compliance * reference);
+}
+} // namespace scan_yaw
 namespace {
 using V3 = Eigen::Vector3d;
 using V2 = Eigen::Vector2d;
 using Cloud = std::vector<V3>;
 using J3 = Eigen::Matrix<double, 3, 6>;
 constexpr double deg = 180. / 3.141592653589793;
+constexpr double long_scan_gap_s = 1.;
 Pose scale_motion(const Pose &p, double ratio) { return Pose::Expmap(ratio * Pose::Logmap(p)); }
 Pose update(const Pose &p, const Vec6 &d) {
     return Pose(gtsam::Rot3::Expmap(d.head<3>()).compose(p.rotation()), p.translation() + d.tail<3>());
@@ -414,10 +446,38 @@ struct Fit {
     int pairs = 0;
     double rmse = NAN, ratio = 0;
     std::string reason = "insufficient_cloud";
+    double yaw_ratio = NAN, yaw_information = 0.;
 };
+// Relative ZYX body coordinates preserve heading and the body origin's X/Y,
+// including for a scanner mounted away from the body origin.
+std::optional<Pose> tilt_height_update(const Equations &model, const Pose &scan, const Pose &previous,
+                                       const Pose &extrinsic, double damping) {
+    const Pose body = scan.compose(extrinsic.inverse());
+    const Pose relative = previous.between(body);
+    const auto angles = relative.rotation().rpy();
+    const auto heading = previous.rotation().compose(gtsam::Rot3::Rz(angles.z()));
+    Eigen::Matrix<double,6,3> basis = Eigen::Matrix<double,6,3>::Zero();
+    basis.block<3,1>(0,0) = heading.compose(gtsam::Rot3::Ry(angles.y())).matrix().col(0);
+    basis.block<3,1>(0,1) = heading.matrix().col(1);
+    const V3 lever = scan.translation() - body.translation();
+    for (int i = 0; i < 2; ++i)
+        basis.block<3,1>(3,i) = basis.block<3,1>(0,i).cross(lever);
+    basis.block<3,1>(3,2) = previous.rotation().matrix().col(2);
+    Eigen::Matrix3d h = basis.transpose() * model.h * basis;
+    if (h.fullPivLu().rank() != 3)
+        return std::nullopt;
+    h.diagonal().array() += damping;
+    const V3 delta = h.ldlt().solve(-basis.transpose() * model.g);
+    if (!delta.allFinite())
+        return std::nullopt;
+    const auto rotation = gtsam::Rot3::RzRyRx(angles.x()+delta.x(), angles.y()+delta.y(), angles.z());
+    V3 origin = relative.translation();
+    origin.z() += delta.z();
+    return previous.compose(Pose(rotation,origin)).compose(extrinsic);
+}
 Fit register_scan(int frame, int attempt, const Cloud &source, const Cloud &target, const Pose &initial,
                   const Pose &previous_body, const Pose &expected, const Pose &extrinsic, bool use_xy,
-                  double image_dt, double scan_dt, std::ostream &trace) {
+                  double image_dt, double scan_dt, std::ostream &trace, bool visual_yaw, bool tilt_height_only = false) {
     Fit fit;
     fit.pose = initial;
     if (target.size() < 8 || source.empty())
@@ -426,8 +486,14 @@ Fit register_scan(int frame, int attempt, const Cloud &source, const Cloud &targ
     const auto axes = previous_body.rotation().matrix().leftCols<2>().transpose().eval();
     const V3 lidar_to_body = extrinsic.inverse().translation();
     const double xy_weight = .04 / (.005 * std::max(1., image_dt / .5));
+    double expected_yaw = 0.;
+    V3 yaw_jacobian;
+    const bool yaw_observed = visual_yaw && use_xy &&
+        scan_yaw::heading(previous_body.rotation(), expected.rotation(), expected_yaw, yaw_jacobian);
+    Support s;
     for (int iter = 0; iter < 20; ++iter) {
-        const auto s = associate(source, target, tree, fit.pose, true);
+        if (!tilt_height_only || iter == 0)
+            s = associate(source, target, tree, fit.pose, true);
         fit.pairs = s.pairs;
         fit.ratio = double(s.pairs) / source.size();
         const bool enough = s.nearby >= 500 && s.pairs >= 400;
@@ -448,6 +514,22 @@ Fit register_scan(int frame, int attempt, const Cloud &source, const Cloud &targ
             sse += e * e;
         }
         fit.rmse = std::sqrt(sse / s.pairs);
+        double heading = 0.;
+        if (yaw_observed && scan_yaw::heading(previous_body.rotation(),
+                fit.pose.rotation().compose(extrinsic.rotation().inverse()), heading, yaw_jacobian)) {
+            if (iter == 0) {
+                // Freeze the gate per attempt. Only scan rows contribute to its geometry.
+                double reference = 0.;
+                fit.yaw_ratio = scan_yaw::conditional_ratio(model.h, yaw_jacobian, previous_body.rotation(), reference);
+                if (fit.yaw_ratio < scan_yaw::weak_ratio)
+                    fit.yaw_information = scan_yaw::visual_ratio * reference;
+            }
+            if (fit.yaw_information > 0.) {
+                const double residual = std::atan2(std::sin(heading-expected_yaw),std::cos(heading-expected_yaw));
+                model.h.topLeftCorner<3,3>().noalias() += fit.yaw_information * yaw_jacobian * yaw_jacobian.transpose();
+                model.g.head<3>().noalias() += fit.yaw_information * residual * yaw_jacobian;
+            }
+        }
         if (use_xy) {
             const V3 lever = fit.pose.rotation() * lidar_to_body;
             const V2 e = xy_weight * axes * (fit.pose.translation() + lever - expected.translation());
@@ -455,23 +537,46 @@ Fit register_scan(int frame, int attempt, const Cloud &source, const Cloud &targ
             model.h.noalias() += j.transpose() * j;
             model.g.noalias() += j.transpose() * e;
         }
-        Mat6 h = model.h;
-        h.diagonal().array() += 1e-6 * std::max(1., model.h.trace() / 6);
-        const Vec6 step = h.ldlt().solve(-model.g);
+        const double damping = 1e-6 * std::max(1., model.h.trace() / 6);
+        Vec6 step;
+        Pose proposed;
+        if (tilt_height_only) {
+            const auto next = tilt_height_update(model, fit.pose, previous_body, extrinsic, damping);
+            if (!next) {
+                fit.reason = "degenerate_tilt_height";
+                return fit;
+            }
+            proposed = *next;
+            step.head<3>() = gtsam::Rot3::Logmap(proposed.rotation().compose(fit.pose.rotation().inverse()));
+            step.tail<3>() = proposed.translation() - fit.pose.translation();
+        } else {
+            Mat6 h = model.h;
+            h.diagonal().array() += damping;
+            step = h.ldlt().solve(-model.g);
+        }
         if (!step.allFinite() || step.head<3>().norm() * deg > 5 || step.tail<3>().norm() > 1) {
             fit.reason = "oversize_step";
             return fit;
         }
-        fit.pose = update(fit.pose, step);
+        fit.pose = tilt_height_only ? proposed : update(fit.pose, step);
         if (step.head<3>().norm() < 1e-4 && step.tail<3>().norm() < 1e-3)
             break;
+    }
+    if (tilt_height_only && fit.rmse < .15) {
+        double sse = 0.;
+        for (const auto &row : s.rows) {
+            const double e = row.normal.dot(fit.pose.transformFrom(row.point) - row.center);
+            sse += e * e;
+        }
+        fit.rmse = std::sqrt(sse / s.pairs);
     }
     const auto corr = initial.between(fit.pose);
     if (fit.rmse >= .15)
         fit.reason = "plane_rmse";
     else if (fit.ratio < .65)
         fit.reason = "inlier_ratio";
-    else if (corr.translation().norm() >= (scan_dt > 1 ? 2 : 1) || angle(corr) >= (scan_dt > 1 ? 10 : 5))
+    else if (corr.translation().norm() >= (scan_dt > long_scan_gap_s ? 2 : 1) ||
+             angle(corr) >= (scan_dt > long_scan_gap_s ? 10 : 5))
         fit.reason = "correction";
     else {
         fit.reason = "registered";
@@ -486,7 +591,8 @@ std::ofstream log_file(const std::filesystem::path &p) {
     return f;
 }
 } // namespace
-int run_two_stage(const Dataset &data, const Frontend &front, const std::filesystem::path &out) {
+int run_two_stage(const Dataset &data, const Frontend &front, const std::filesystem::path &out,
+                  bool visual_yaw, bool gap_pnp_retry, bool gap_tilt_retry, bool gap_tilt_height_fit) {
     const int n = data.pairs.size();
     const auto &ext = data.calibration.body_lidar;
     std::vector<std::vector<Match>> matches(n);
@@ -504,7 +610,10 @@ int run_two_stage(const Dataset &data, const Frontend &front, const std::filesys
     stats << "frame,window_begin,pnp,cached,forward,backward,xy,visual_refined,visual_reason,visual_history,"
              "scan_history,scan_attempt,scan_reason,pairs,inlier_ratio,plane_rmse_m\n";
     auto attempts = log_file(out / "scan_attempts.csv");
-    attempts << "frame,attempt,accepted,reason,pairs,inlier_ratio,plane_rmse_m\n";
+    attempts << "frame,attempt,accepted,reason,pairs,inlier_ratio,plane_rmse_m";
+    if (visual_yaw) attempts << ",conditional_yaw_ratio,yaw_factor_information";
+    if (gap_pnp_retry || gap_tilt_retry) attempts << ",seed_source";
+    attempts << '\n';
     status << "frame,local_status,frontend_initialized\n0,anchor,1\n";
     History visual_history, scan_history;
     std::vector<Pose> image(n), visual(n);
@@ -542,18 +651,41 @@ int run_two_stage(const Dataset &data, const Frontend &front, const std::filesys
             prediction = Pose(prediction.rotation(),
                               expected.translation() - prediction.rotation() * ext.inverse().translation());
         auto src = prepare(front.packets[i], ext, true);
-        auto try_scan = [&](int attempt, const Pose &initial) {
-            Fit fit = register_scan(i, attempt, src, st, initial, prev_body, expected, ext, v.observed, dt,
-                                    scan_dt, trace);
+        auto try_scan = [&](int attempt, const Pose &initial, const char *seed_source, bool use_visual,
+                            bool tilt_height_only = false) {
+            Fit fit = register_scan(i, attempt, src, st, initial, prev_body, expected, ext, use_visual, dt,
+                                    scan_dt, trace, visual_yaw, tilt_height_only);
             attempts << i << ',' << attempt << ',' << fit.accepted << ',' << fit.reason << ',' << fit.pairs
-                     << ',' << fit.ratio << ',' << fit.rmse << '\n';
+                     << ',' << fit.ratio << ',' << fit.rmse;
+            if (visual_yaw) attempts << ',' << fit.yaw_ratio << ',' << fit.yaw_information;
+            if (gap_pnp_retry || gap_tilt_retry) attempts << ',' << seed_source;
+            attempts << '\n';
             return fit;
         };
         int attempt = 0;
-        auto fit = try_scan(attempt, prediction);
-        if (!fit.accepted && v.observed) {
+        auto fit = try_scan(attempt, prediction, "prediction", v.observed);
+        const bool retry_from_pnp = gap_pnp_retry && scan_dt > long_scan_gap_s &&
+            front.initialized[i] && v.reason == "insufficient_visual_support";
+        if (!fit.accepted && (v.observed || retry_from_pnp)) {
             ++attempt;
-            fit = try_scan(attempt, expected.compose(ext));
+            // Without visual support, vm is the unrefined PnP increment. It supplies
+            // only the scan seed; register_scan still receives use_xy=false.
+            fit = try_scan(attempt, expected.compose(ext), v.observed ? "visual" : "metric_pnp", v.observed);
+        }
+        if (gap_tilt_retry && !fit.accepted && scan_dt > long_scan_gap_s && registered[i - 1]) {
+            // Preserve the predicted body origin and relative heading. Drop only
+            // the extrapolated roll/pitch increment for this independent ICP seed.
+            const Pose predicted_body = prediction.compose(ext.inverse());
+            const auto forward = prev_body.rotation().between(predicted_body.rotation()).matrix().col(0).eval();
+            if (forward.head<2>().squaredNorm() > 1e-8) {
+                const auto rotation = prev_body.rotation().compose(gtsam::Rot3::Rz(std::atan2(forward.y(),forward.x())));
+                const Pose seed_scan = Pose(rotation,predicted_body.translation()).compose(ext);
+                if (!seed_scan.rotation().equals(prediction.rotation(),1e-8)) {
+                    fit = try_scan(++attempt, seed_scan, "previous_tilt", false);
+                    if (gap_tilt_height_fit && !v.observed && fit.reason == "oversize_step")
+                        fit = try_scan(++attempt, seed_scan, "previous_tilt_height_fit", false, true);
+                }
+            }
         }
         const Pose scan = fit.accepted ? fit.pose : prediction;
         const Pose increment = previous_scan.between(scan);

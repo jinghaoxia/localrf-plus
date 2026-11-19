@@ -42,6 +42,11 @@ void help() {
     std::cout<<"Visual + directional ICP factor-graph tracking (algorithm validation)\n"
       "tracking_cli --dataset-dir DIR --end N --out NEW_DIR [--mode directional|plain|two-stage]\n"
       "  two-stage: five frames, cached PnP, bidirectional pixels + window planes, then scan planes + body XY.\n"
+      "  [--weak-scan-visual-yaw 0|1] Two-stage only: add visual yaw in weak scan geometry (default 0).\n"
+      "  [--pnp-guide-car-filter 0|1] Two-stage only: exclude guide-car candidates from metric PnP (default 0).\n"
+      "  [--gap-tilt-retry 0|1] Retry a rejected long-gap scan from the last registered body tilt (default 0).\n"
+      "  [--gap-tilt-height-fit 0|1] Retry an oversized previous-tilt fit using only roll, pitch and height (default 0).\n"
+      "  [--gap-pnp-retry 0|1] Two-stage only: retry a rejected long-gap scan from metric PnP (default 0).\n"
       "  [--scans 0|1] [--ranges 0|1] [--window 5] [--iterations 30] [--outer-iterations 2]\n"
       "  [--visual-motion raw|full|translation|xy]  Default raw jointly relinearizes V/R/ICP.\n"
       "  [--pnp-window-fallback 0|1|2]  0=off, 1=cached metric points, 2=rebuild with window poses.\n"
@@ -59,7 +64,7 @@ void help() {
 int main(int argc,char** argv) {
  try {
     std::filesystem::path directory,out,step_reference;std::size_t end=0;int single_window=-1;Options options;
-    bool scan_only=false,rebuild_pnp=false,two_stage=false;
+    bool scan_only=false,rebuild_pnp=false,two_stage=false,visual_yaw=false,gap_pnp_retry=false,gap_tilt_retry=false,gap_tilt_height_fit=false;
     std::set<std::string> supplied;
     for(int i=1;i<argc;++i) {
         std::string a=argv[i];if(a=="--help"){help();return 0;}
@@ -76,7 +81,14 @@ int main(int argc,char** argv) {
         else if(a=="--scan-variance-floor")options.scan_variance_floor=std::stod(v);
         else if(a=="--visual-motion") {if(v!="full"&&v!="translation"&&v!="xy"&&v!="raw")throw std::invalid_argument("unknown visual motion mode");options.visual_motion=v;}
         else if(a=="--mode") {two_stage=v=="two-stage";if(!two_stage&&v!="directional"&&v!="plain")throw std::invalid_argument("unknown mode");options.directional=v=="directional";}
-        else if(a=="--pnp-window-fallback") {
+        else if(a=="--weak-scan-visual-yaw" || a=="--gap-pnp-retry" || a=="--gap-tilt-retry" || a=="--gap-tilt-height-fit" || a=="--pnp-guide-car-filter") {
+            if(v!="0"&&v!="1")throw std::invalid_argument(a+" must be 0 or 1");
+            if(a=="--weak-scan-visual-yaw") visual_yaw=v=="1";
+            else if(a=="--pnp-guide-car-filter") options.pnp_guide_car_filter=v=="1";
+            else if(a=="--gap-tilt-retry") gap_tilt_retry=v=="1";
+            else if(a=="--gap-tilt-height-fit") gap_tilt_height_fit=v=="1";
+            else gap_pnp_retry=v=="1";
+        } else if(a=="--pnp-window-fallback") {
             if(v!="0" && v!="1" && v!="2") throw std::invalid_argument("PnP window fallback must be 0, 1 or 2");
             options.pnp_window_fallback=v!="0";rebuild_pnp=v=="2";
         }
@@ -98,13 +110,16 @@ int main(int argc,char** argv) {
     if(single_window>=0&&(end<static_cast<std::size_t>(single_window+2)||end-single_window>8))
         throw std::invalid_argument("single-window diagnosis requires 2 to 8 frames");
     if(two_stage) {
-        const std::set<std::string> allowed={"--mode","--dataset-dir","--out","--end","--window","--pnp-window-fallback","--max-features","--seed"};
+        const std::set<std::string> allowed={"--mode","--dataset-dir","--out","--end","--window","--pnp-window-fallback","--max-features","--seed","--weak-scan-visual-yaw","--gap-pnp-retry","--pnp-guide-car-filter","--gap-tilt-retry","--gap-tilt-height-fit"};
         for(const auto& name:supplied) if(!allowed.count(name))
             throw std::invalid_argument("unsupported two-stage option: "+name);
         if(options.window!=5 || (supplied.count("--pnp-window-fallback") && (!options.pnp_window_fallback || rebuild_pnp)))
             throw std::invalid_argument("two-stage uses a five-frame window and cached PnP (mode 1)");
+        if(gap_tilt_height_fit && !gap_tilt_retry)
+            throw std::invalid_argument("--gap-tilt-height-fit requires --gap-tilt-retry 1");
         options.pnp_window_fallback=true;
-    }
+    } else if(supplied.count("--weak-scan-visual-yaw") || supplied.count("--gap-pnp-retry") || supplied.count("--pnp-guide-car-filter") || supplied.count("--gap-tilt-retry") || supplied.count("--gap-tilt-height-fit"))
+        throw std::invalid_argument("selected option requires two-stage mode");
     if(scan_only)options.use_scans=true;
     if(options.scan_variance_floor<0.||!std::isfinite(options.scan_variance_floor))throw std::invalid_argument("invalid scan variance floor");
     const bool refresh=options.refresh_range_associations&&options.visual_motion=="raw"&&!scan_only;
@@ -143,6 +158,15 @@ int main(int argc,char** argv) {
         for(const char* key:{"dataset","end","window","seed","max_features","gt_read","pnp_window_fallback","scan_time_contract","coordinates"})
             stage[key]=YAML::Clone(manifest[key]);
         stage["schema"]=1;stage["mode"]="two-stage";
+        if (options.pnp_guide_car_filter) stage["pnp_guide_car_filter"]=true;
+        if (gap_tilt_height_fit) stage["gap_tilt_height_fit"]=true;
+        if (gap_tilt_retry) stage["gap_tilt_retry"]=true;
+        if (gap_pnp_retry) stage["gap_pnp_retry"]=true;
+        if (visual_yaw) {
+            stage["weak_scan_visual_yaw"]=true;
+            stage["scan_yaw_weak_ratio"]=scan_yaw::weak_ratio;
+            stage["visual_yaw_information_ratio"]=scan_yaw::visual_ratio;
+        }
         stage["history_max_previous_frames"]=4;
         stage["visual_plane_min_pairs"]=150;stage["scan_plane_min_pairs"]=400;
         stage["scan_min_inlier_ratio"]=.65;stage["scan_max_rmse_m"]=.15;
@@ -150,6 +174,16 @@ int main(int argc,char** argv) {
         yaml_file(out/"manifest.yaml",stage);
     } else yaml_file(out/"manifest.yaml",manifest);
     auto frontend=build_frontend(data,options,rebuild_pnp);write_tum(out/"initial.tum",data,frontend.initial);
+    if(options.pnp_guide_car_filter) {
+        std::ofstream masks(out/"guide_car.csv");
+        masks<<"frame,count,raw_ids\n";
+        for(std::size_t i=0;i<frontend.packets.size();++i) {
+            const auto& ids=frontend.packets[i].pnp_excluded_ids;
+            masks<<i<<','<<ids.size()<<',';
+            for(std::size_t j=0;j<ids.size();++j) masks<<(j?" ":"")<<ids[j];
+            masks<<'\n';
+        }
+    }
     std::ofstream pixels(out/"pixels.csv"),front(out/"frontend.csv");
     pixels<<"track,frame,u,v\n"<<std::setprecision(17);
     for(const auto& t:frontend.tracks)for(const auto& p:t.pixels)pixels<<t.id<<','<<p.frame<<','<<p.uv.x()<<','<<p.uv.y()<<'\n';
@@ -160,7 +194,7 @@ int main(int argc,char** argv) {
              <<s.direct.time_supported<<','<<s.direct.projected<<','<<s.direct.associated<<','<<s.direct_candidates<<','
              <<s.history_candidates<<','<<s.used_history<<'\n';
     }
-    if(two_stage) return run_two_stage(data,frontend,out);
+    if(two_stage) return run_two_stage(data,frontend,out,visual_yaw,gap_pnp_retry,gap_tilt_retry,gap_tilt_height_fit);
     std::ofstream ranges(out/"ranges.csv");
     ranges<<"window_end,outer,track,frame,scan,raw_id,x,y,z,range,sigma,pixel_distance,spread,neighbors,a,b,alpha\n"<<std::setprecision(17);
     auto poses=frontend.initial;std::vector<std::string> status(end,"unavailable");status[0]="anchor";

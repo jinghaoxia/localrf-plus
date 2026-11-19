@@ -13,7 +13,7 @@ foreach(component core imgproc imgcodecs video calib3d features2d flann)
   find_library(OPENCV_${component} opencv_${component} REQUIRED)
   list(APPEND TRACKING_LIBS ${OPENCV_${component}})
 endforeach()
-add_library(tracking_core src/geometry.cpp src/data.cpp src/frontend.cpp
+add_library(tracking_core src/geometry.cpp src/data.cpp src/guide_car.cpp src/frontend.cpp
   src/factors.cpp src/solver.cpp src/scan_constraint.cpp src/motion_constraint.cpp src/two_stage.cpp)
 target_include_directories(tracking_core PUBLIC include ${EIGEN_INCLUDE_DIR}
   ${GTSAM_INCLUDE_DIR} ${OPENCV_INCLUDE_DIR} ${YAML_INCLUDE_DIR})

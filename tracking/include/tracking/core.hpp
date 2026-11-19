@@ -23,6 +23,7 @@ struct Options {
     double max_time_gap = .75, max_extrapolation = .25;
     bool directional = true, use_ranges = true, use_scans = true, allow_start_extrapolation = true;
     bool refresh_range_associations = true;
+    bool pnp_guide_car_filter = false;
     bool pnp_window_fallback = false;
     bool scan_front_filter = false; // Dataset-specific foreground-box ablation, in body coordinates.
     bool scan_spatial_groups = false; // Contiguous first-body XY regions instead of interleaved cell hashes.
@@ -43,7 +44,12 @@ struct Pair {
     std::int64_t camera_us = 0, lidar_us = 0;
 };
 struct RawPoint { std::size_t id = 0; Eigen::Vector3d xyz = Eigen::Vector3d::Zero(); };
-struct Packet { cv::Mat image; std::vector<RawPoint> points; };
+std::vector<std::size_t> guide_car_returns(const std::vector<RawPoint>&, const Pose& body_lidar);
+struct Packet {
+    cv::Mat image;
+    std::vector<RawPoint> points;
+    std::vector<std::size_t> pnp_excluded_ids; // Sorted original PCD record IDs, only for metric association.
+};
 struct Dataset {
     std::filesystem::path directory;
     Calibration calibration;

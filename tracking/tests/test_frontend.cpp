@@ -197,6 +197,26 @@ void test_window_history_geometry() {
     poses[0]=rigid.compose(Pose(gtsam::Rot3(),Eigen::Vector3d(.5,0,0)));
     check(!rebuild_history_point(r,poses,0,2,c,o),"reject an old echo that has left the pixel domain");
 }
+void test_guide_car() {
+    const Pose extrinsic(gtsam::Rot3::Yaw(.2),Eigen::Vector3d(0,0,1.29));
+    std::vector<RawPoint> points;
+    auto add=[&](double x,double y,double height) {
+        const auto id=2*points.size()+3;
+        points.push_back({id,extrinsic.transformTo(Eigen::Vector3d(x,y,.1*y+height))});
+        return id;
+    };
+    for(double x:{4.2,5.2}) {
+        for(int i=0;i<20;++i) for(int side:{-1,1}) add(x,side*(3.+i*.02),0.);
+    }
+    add(4.6,.1,0.);
+    check(guide_car_returns(points,extrinsic).empty(),"sloping ground must remain available");
+    std::vector<std::size_t> expected;
+    for(int i=0;i<6;++i) for(int j=0;j<8;++j)
+        expected.push_back(add(4.30+i*.12,-.40+j*.11,.5+.1*i));
+    expected.push_back(add(4.55,.15,.17));
+    add(4.65,-1.65,.4);
+    check(guide_car_returns(points,extrinsic)==expected,"isolate raised compact cluster in body frame and keep low body echo IDs");
+}
 void test_association() {
     auto data=synthetic_data();Options options;
     std::vector<Pose> poses(3);
@@ -208,6 +228,10 @@ void test_association() {
     near(ranges[0]->range,3.,1e-12,"range is original radial measurement");
     check(ranges[0]->sigma>=options.range_floor,"range uncertainty floor");
     check(range_domain_valid(*ranges[0],poses,data.calibration,options),"valid range domain");
+    for(const auto& p:packets[0].points) packets[0].pnp_excluded_ids.push_back(p.id);
+    std::sort(packets[0].pnp_excluded_ids.begin(),packets[0].pnp_excluded_ids.end());
+    check(!associate_ranges(data,packets,poses,0,pixels,0,3,options)[0],"excluded echoes must not support a metric landmark");
+    packets[0].pnp_excluded_ids.clear();
     packets[0].points[1].xyz*=1.2;
     check(!associate_ranges(data,packets,poses,0,{{320,200}},0,3,options)[0],"radial foreground/background jump must reject");
     packets[0]=surface(data.calibration);
@@ -301,7 +325,7 @@ void test_range_refresh() {
 int main() {
     try {
         TemporaryDirectory temporary;
-        test_pcd(temporary.path);test_dataset(temporary.path);test_pnp_time_gap(temporary.path/"gap");test_association();test_window_history_geometry();test_landmarks();test_range_refresh();
+        test_pcd(temporary.path);test_dataset(temporary.path);test_pnp_time_gap(temporary.path/"gap");test_guide_car();test_association();test_window_history_geometry();test_landmarks();test_range_refresh();
         std::cout<<"frontend and data tests passed\n";
         return 0;
     } catch(const std::exception& error) {

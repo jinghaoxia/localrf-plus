@@ -93,12 +93,15 @@ bool visible_landmark(const Eigen::Vector3d& point,const std::vector<Pixel>& pix
 
 std::vector<std::optional<RangeObservation>> associate_ranges(
     const Dataset& data,const std::vector<Packet>& packets,const std::vector<Pose>& poses,
-    int frame,const std::vector<Eigen::Vector2d>& pixels,int begin,int end,const Options& options) {
+    int frame,const std::vector<Eigen::Vector2d>& pixels,int begin,int end,const Options& options,
+    RangeSelectionStats* stats) {
+    if(stats) *stats={};
     std::vector<std::optional<RangeObservation>> result(pixels.size());
     if(frame<begin || frame>=end || end>static_cast<int>(poses.size()) ||
        frame>=static_cast<int>(packets.size()) || options.association_radius_px<=0) return result;
     const auto support=time_support(data.pairs,data.pairs.at(frame).lidar_us,begin,end,options);
     if(!support) return result;
+    if(stats) stats->time_supported=true;
     const auto& c=data.calibration;
     const Pose world_lidar=timed_pose(poses,*support).compose(c.body_lidar);
     const Pose camera_lidar=poses.at(frame).compose(c.body_camera).inverse().compose(world_lidar);
@@ -110,6 +113,7 @@ std::vector<std::optional<RangeObservation>> associate_ranges(
         const auto uv=project(camera_point,c.K);
         if(in_image(uv,c,0.)) projected.push_back({&point,uv,camera_point.z()});
     }
+    if(stats) stats->projected=static_cast<int>(projected.size());
     if(projected.size()<3) return result;
     cv::Mat coordinates(static_cast<int>(projected.size()),2,CV_32F);
     for(std::size_t i=0;i<projected.size();++i) {
@@ -174,6 +178,7 @@ std::vector<std::optional<RangeObservation>> associate_ranges(
     std::set<std::size_t> used;
     for(const auto& proposal:proposals) if(used.insert(proposal.observation.raw_id).second)
         result[proposal.pixel_index]=proposal.observation;
+    if(stats) stats->associated=static_cast<int>(used.size());
     return result;
 }
 
@@ -187,7 +192,47 @@ bool range_domain_valid(const RangeObservation& observation,const std::vector<Po
     } catch(const std::exception&) {return false;}
 }
 
-Frontend build_frontend(const Dataset& data,const Options& options) {
+std::optional<PnpSolution> fit_metric_pnp(const std::vector<cv::Point3d>& objects,
+        const std::vector<cv::Point2d>& images,const Calibration& c,const Pose& previous,double dt) {
+    if(objects.size()!=images.size()) throw std::invalid_argument("unpaired PnP inputs");
+    if(objects.size()<12) return {};
+    cv::Mat rvec,tvec,inliers,rotation;
+    const auto K=cv_intrinsics(c);
+    try {
+        if(!cv::solvePnPRansac(objects,images,K,cv::noArray(),rvec,tvec,false,100,3.,.999,
+                              inliers,cv::SOLVEPNP_EPNP) || inliers.rows<10) return {};
+        std::vector<cv::Point3d> inlier_objects;
+        std::vector<cv::Point2d> inlier_images;
+        for(int row=0;row<inliers.rows;++row) {
+            const int i=inliers.at<int>(row);
+            inlier_objects.push_back(objects[i]);
+            inlier_images.push_back(images[i]);
+        }
+        if(!cv::solvePnP(inlier_objects,inlier_images,K,cv::noArray(),rvec,tvec,true,cv::SOLVEPNP_ITERATIVE)) return {};
+        cv::Rodrigues(rvec,rotation);
+    } catch(const cv::Exception&) {return {};}
+    Eigen::Matrix4d matrix=Eigen::Matrix4d::Identity();
+    for(int row=0;row<3;++row) {
+        for(int col=0;col<3;++col) matrix(row,col)=rotation.at<double>(row,col);
+        matrix(row,3)=tvec.at<double>(row);
+    }
+    if(!matrix.allFinite()) return {};
+    const Pose body=Pose(matrix).inverse().compose(c.body_camera.inverse());
+    const Pose relative=previous.between(body);
+    if(relative.translation().norm()>std::max(.5,2.*dt) ||
+       gtsam::Rot3::Logmap(relative.rotation()).norm()>std::max(.261799,1.047198*dt)) return {};
+    return PnpSolution{body,inliers};
+}
+
+std::optional<Eigen::Vector3d> rebuild_history_point(const RangeObservation& r,
+        const std::vector<Pose>& poses,int begin,int frame,const Calibration& c,const Options& options) {
+    if(r.frame<begin || r.frame>=frame || r.support.a<begin || r.support.b>=frame ||
+       !range_domain_valid(r,poses,c,options)) return {};
+    const auto center=timed_pose(poses,r.support).compose(c.body_lidar).translation();
+    return ray_sphere_point(poses.at(r.frame).compose(c.body_camera),r.pixel,c.K,center,r.range);
+}
+
+Frontend build_frontend(const Dataset& data,const Options& options,bool capture_history) {
     if(options.max_features<12) throw std::invalid_argument("max_features must be at least 12");
     if(data.pairs.size()<2) throw std::invalid_argument("frontend requires at least two frames");
     cv::setRNGSeed(static_cast<int>(options.seed));
@@ -195,6 +240,10 @@ Frontend build_frontend(const Dataset& data,const Options& options) {
     const std::size_t count=data.pairs.size();
     front.initial.assign(count,Pose()); front.initialized.assign(count,false); front.pnp_inliers.assign(count,0);
     front.initialized[0]=true;
+    front.pnp_stats.resize(count);
+    // Keys are continuous LK track IDs. A fallback inlier never renews its depth.
+    struct MetricPoint { Eigen::Vector3d world; RangeObservation range; };
+    std::map<std::size_t,MetricPoint> history;
     std::vector<cv::Point2f> active; std::vector<std::size_t> active_ids;
     const auto append_corners=[&](int frame) {
         const auto added=corners(front.packets[frame].image,active,options.max_features-static_cast<int>(active.size()));
@@ -231,46 +280,79 @@ Frontend build_frontend(const Dataset& data,const Options& options) {
         }
         std::vector<Eigen::Vector2d> previous_pixels;
         for(const auto& point:previous_good) previous_pixels.emplace_back(point.x,point.y);
-        bool initialized=false; std::size_t pnp_candidates=0;
+        const int window_begin=std::max(0,static_cast<int>(frame)+1-options.window);
+        for(auto it=history.begin();it!=history.end();) {
+            if(std::min(it->second.range.frame,it->second.range.support.a)<window_begin) it=history.erase(it);
+            else ++it;
+        }
+        auto& stats=front.pnp_stats[frame];
+        stats.tracked=static_cast<int>(ids.size());
+        bool initialized=false;
+        std::size_t max_direct_candidates=0;
+        std::map<std::size_t,MetricPoint> new_depths;
         for(int iteration=0;iteration<2;++iteration) {
+            RangeSelectionStats selection;
             const auto ranges=associate_ranges(data,front.packets,front.initial,static_cast<int>(frame)-1,
-                previous_pixels,0,static_cast<int>(frame)+1,options);
+                previous_pixels,0,static_cast<int>(frame)+1,options,&selection);
             std::vector<cv::Point3d> objects; std::vector<cv::Point2d> images;
+            std::vector<std::size_t> indices;
             for(std::size_t i=0;i<ranges.size();++i) if(ranges[i]) {
                 const auto lidar=timed_pose(front.initial,ranges[i]->support).compose(data.calibration.body_lidar);
                 const auto point=ray_sphere_point(front.initial[frame-1].compose(data.calibration.body_camera),
                     previous_pixels[i],data.calibration.K,lidar.translation(),ranges[i]->range);
-                if(point) {objects.emplace_back(point->x(),point->y(),point->z()); images.emplace_back(current_good[i]);}
+                if(point) {objects.emplace_back(point->x(),point->y(),point->z()); images.emplace_back(current_good[i]);indices.push_back(i);}
             }
-            pnp_candidates=std::max(pnp_candidates,objects.size());
-            if(objects.size()<12) break;
-            cv::Mat rvec,tvec,inliers;
-            bool success=false;
-            try {success=cv::solvePnPRansac(objects,images,cv_intrinsics(data.calibration),cv::noArray(),rvec,tvec,
-                false,100,3.,.999,inliers,cv::SOLVEPNP_EPNP);} catch(const cv::Exception&) {break;}
-            if(!success || inliers.rows<10) break;
-            std::vector<cv::Point3d> inlier_objects; std::vector<cv::Point2d> inlier_images;
-            for(int row=0;row<inliers.rows;++row) {
-                const int id=inliers.at<int>(row);inlier_objects.push_back(objects[id]);inlier_images.push_back(images[id]);
+            max_direct_candidates=std::max(max_direct_candidates,objects.size());
+            // Report the first direct attempt, before refinement or fallback.
+            if(iteration==0) {
+                stats.direct=selection;
+                stats.direct_candidates=static_cast<int>(objects.size());
             }
-            cv::solvePnP(inlier_objects,inlier_images,cv_intrinsics(data.calibration),cv::noArray(),rvec,tvec,true,cv::SOLVEPNP_ITERATIVE);
-            cv::Mat rotation; cv::Rodrigues(rvec,rotation); Eigen::Matrix4d matrix=Eigen::Matrix4d::Identity();
-            for(int row=0;row<3;++row) {
-                for(int col=0;col<3;++col) matrix(row,col)=rotation.at<double>(row,col);
-                matrix(row,3)=tvec.at<double>(row);
+            const bool fallback=options.pnp_window_fallback && !selection.time_supported;
+            if(fallback) {
+                for(std::size_t i=0;i<ids.size();++i) {
+                    const auto it=history.find(ids[i]);
+                    if(it==history.end()) continue;
+                    const auto& point=it->second.world;
+                    objects.emplace_back(point.x(),point.y(),point.z());
+                    images.emplace_back(current_good[i]);
+                    if(capture_history) front.history_matches[frame].push_back(
+                        {ids[i],it->second.range,point,current_good[i]});
+                }
+                stats.history_candidates=static_cast<int>(objects.size());
             }
-            if(!matrix.allFinite()) break;
-            const Pose candidate=Pose(matrix).inverse().compose(data.calibration.body_camera.inverse());
-            const Pose relative=front.initial[frame-1].between(candidate);
-            if(relative.translation().norm()>std::max(.5,2.*dt) ||
-                gtsam::Rot3::Logmap(relative.rotation()).norm()>std::max(.261799,1.047198*dt)) break;
+            const auto fit=fit_metric_pnp(objects,images,data.calibration,front.initial[frame-1],dt);
+            if(!fit) break;
+            const auto& candidate=fit->body;
+            const auto& inliers=fit->inliers;
             front.initial[frame]=candidate; initialized=true;front.pnp_inliers[frame]=inliers.rows;
+            stats.used_history=fallback;
+            if(fallback) break; // Frozen world points cannot benefit from re-associating this scan.
+            if(!options.pnp_window_fallback || !front.initialized[frame-1]) continue;
+            // The scan interpolation can depend on the newly refined pose.
+            // Rebuild each accepted depth at that pose before retaining it.
+            new_depths.clear();
+            for(int row=0;row<inliers.rows;++row) {
+                const auto i=indices[inliers.at<int>(row)];
+                const auto& r=*ranges[i];
+                if(!front.initialized[r.support.a] && r.support.a!=static_cast<int>(frame)) continue;
+                if(!front.initialized[r.support.b] && r.support.b!=static_cast<int>(frame)) continue;
+                if(!range_domain_valid(r,front.initial,data.calibration,options)) continue;
+                const auto center=timed_pose(front.initial,r.support).compose(data.calibration.body_lidar).translation();
+                const auto point=ray_sphere_point(front.initial[frame-1].compose(data.calibration.body_camera),
+                    r.pixel,data.calibration.K,center,r.range);
+                if(!point) continue;
+                const auto local=candidate.compose(data.calibration.body_camera).transformTo(*point);
+                if(local.z()<=.1 || (project(local,data.calibration.K)-Eigen::Vector2d(current_good[i].x,current_good[i].y)).norm()>3.) continue;
+                new_depths.emplace(ids[i],MetricPoint{*point,r});
+            }
         }
+        for(const auto& [id,point]:new_depths) history.insert_or_assign(id,point);
         front.initialized[frame]=initialized;
         if(!initialized && front.reason.empty()) front.reason="metric_initialization_failed_at_"+std::to_string(frame);
         active=std::move(current_good);active_ids=std::move(ids);append_corners(static_cast<int>(frame));
         std::cout<<"frontend "<<frame+1<<'/'<<count<<" tracks="<<previous_pixels.size()
-                 <<" range_candidates="<<pnp_candidates<<" pnp="<<front.pnp_inliers[frame]
+                 <<" range_candidates="<<max_direct_candidates<<" history_candidates="<<stats.history_candidates<<" pnp="<<front.pnp_inliers[frame]
                  <<" initialized="<<initialized<<std::endl;
     }
     if(front.reason.empty()) front.reason="initialized";
@@ -337,5 +419,36 @@ std::vector<Landmark> make_landmarks(const Dataset& data,const Frontend& front,
         if(!any) break;
     }
     return result;
+}
+
+int refresh_ranges(Graph& graph,const Dataset& data,const Frontend& front,const Options& options) {
+    if(graph.begin<0 || graph.end>static_cast<int>(graph.poses.size()) || graph.end-graph.begin<2)
+        throw std::invalid_argument("invalid range refresh window");
+    std::vector<std::optional<RangeObservation>> best(graph.landmarks.size());
+    if(options.use_ranges)for(int frame=graph.begin;frame<graph.end;++frame) {
+        std::vector<Eigen::Vector2d> pixels;std::vector<std::size_t> owners;
+        for(std::size_t index=0;index<graph.landmarks.size();++index)
+            for(const auto& pixel:graph.landmarks[index].pixels)if(pixel.frame==frame) {
+                pixels.push_back(pixel.uv);owners.push_back(index);
+            }
+        const auto associated=associate_ranges(data,front.packets,graph.poses,frame,pixels,graph.begin,graph.end,options);
+        for(std::size_t index=0;index<associated.size();++index)if(associated[index]) {
+            auto& selected=best[owners[index]];
+            if(!selected || associated[index]->sigma<selected->sigma)selected=associated[index];
+        }
+    }
+    // Refresh only the measurement association. Keep optimized points and all
+    // pixel observations, including tracks that no longer have a valid echo.
+    std::set<std::pair<int,std::size_t>> used;
+    int changed=0;
+    for(std::size_t index=0;index<graph.landmarks.size();++index) {
+        auto& previous=graph.landmarks[index].range;const auto& current=best[index];
+        if(current && !used.emplace(current->scan,current->raw_id).second)
+            throw std::logic_error("range refresh produced a duplicate raw echo");
+        if(previous.has_value()!=current.has_value() ||
+           (previous && current && (previous->scan!=current->scan || previous->raw_id!=current->raw_id)))++changed;
+        previous=current;
+    }
+    return changed;
 }
 } // namespace tracking

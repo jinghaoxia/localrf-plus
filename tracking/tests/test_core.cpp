@@ -1,4 +1,4 @@
-#include "tracking/core.hpp"
+#include "fixtures.hpp"
 #include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
 #include <iostream>
@@ -59,7 +59,7 @@ void time_and_geometry() {
     require(invalid,"invalid depth must not be clamped");
 }
 void derivatives_and_schur() {
-    Options o;o.huber=1e8;Graph g=perturbed(fixture(true,true));g.landmarks.resize(3);
+    Options o;o.use_ranges=true;o.huber=1e8;Graph g=perturbed(fixture(true,true));g.landmarks.resize(3);
     // Include both signs of asynchronous scan time in the same Jacobian check.
     g.landmarks[1].range->support={1,2,.3,false};
     const int nx=12,np=9,n=nx+np;const double eps=1e-6;
@@ -82,7 +82,7 @@ void derivatives_and_schur() {
     require((reduced.g-expected_g).norm()<1e-7,"joint nuisance Schur gradient");
 }
 void gauge_and_solve() {
-    Options o;o.huber=1e8;o.association_radius_px=10.;o.iterations=40;
+    Options o;o.use_ranges=true;o.huber=1e8;o.association_radius_px=10.;o.iterations=40;
     auto truth=fixture();auto initial=perturbed(truth);
     auto result=solve(initial,o);
     require(result.converged,"metric graph must converge: "+result.reason);
@@ -105,8 +105,7 @@ void gauge_and_solve() {
     Graph empty=truth;empty.landmarks.clear();auto missing=solve(empty,o);
     require(!missing.converged&&missing.reason=="no_observations","no observations cannot be success");
     // Knowing frame 2 relative to the anchor does not make motion 1->2 known.
-    ScanConstraint scan;scan.first_support={0,0,0,false};scan.second_support={2,2,0,false};
-    scan.measurement=truth.poses[2];scan.sqrt_information=100.*Mat6::Identity();
+    auto scan=synthetic_icp(truth.poses[2],100.*Mat6::Identity());scan.first_support={0,0,0,false};scan.second_support={2,2,0,false};
     empty.scans.push_back(scan);o.use_scans=true;
     auto relative=solve(empty,o);
     require(relative.rank==6&&relative.latest_rank==0,"latest support must eliminate uncertainty of preceding pose");

@@ -1,11 +1,10 @@
 #include "tracking/core.hpp"
-
-#include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
+#include <opencv2/flann.hpp>
+#include <opencv2/flann/kdtree_single_index.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <limits>
 #include <map>
 #include <numeric>
 #include <set>
@@ -14,347 +13,243 @@
 
 namespace tracking {
 namespace {
-// These are validation settings, not calibrated sensor uncertainties. In
-// particular the point-to-point optimizer's Hessian is NEVER exported.
-constexpr std::size_t kMaximumPoints = 384;
-constexpr std::size_t kMinimumPairs = 24;
-constexpr double kCorrespondenceDistance = .6;
-constexpr double kVoxelSize = .12;
-constexpr double kProfileTrimFraction = .8;
-constexpr double kEffectiveBlocks = 24.;
 using Cloud = std::vector<RawPoint>;
-using Cell = std::tuple<long long, long long, long long>;
-
-Vec6 scale_vector(const Options& options) {
-    Vec6 scale;
-    scale.head<3>().setConstant(options.rotation_scale);
-    scale.tail<3>().setConstant(options.translation_scale);
-    return scale;
+using Cell = std::tuple<long long,long long,long long>;
+constexpr int minimum_pairs=40;
+constexpr double match_distance=.6;
+Vec6 scales(const Options& o) {
+    Vec6 d;d.head<3>().setConstant(o.rotation_scale);d.tail<3>().setConstant(o.translation_scale);return d;
 }
-
-std::uint64_t cell_hash(const Cell& cell) {
-    const auto mix = [](std::uint64_t x) {
-        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
-        x ^= x >> 27; x *= 0x94d049bb133111ebULL;
-        return x ^ (x >> 31);
-    };
-    return mix(static_cast<std::uint64_t>(std::get<0>(cell))) ^
-           mix(static_cast<std::uint64_t>(std::get<1>(cell)) + 0x9e3779b97f4a7c15ULL) ^
-           mix(static_cast<std::uint64_t>(std::get<2>(cell)) + 0x632be59bd9b4e019ULL);
+Cell cell(const Eigen::Vector3d& p,double size) {
+    return {static_cast<long long>(std::floor(p.x()/size)),static_cast<long long>(std::floor(p.y()/size)),
+            static_cast<long long>(std::floor(p.z()/size))};
 }
-
-Cloud select_pool(const Cloud& input, std::size_t residue) {
-    std::map<Cell, RawPoint> cells;
-    std::set<std::size_t> ids;
-    for (const auto& point : input) {
-        if (point.id % 4 != residue || !point.xyz.allFinite()) continue;
-        if (!ids.insert(point.id).second) throw std::invalid_argument("duplicate scan raw ID");
-        const double range = point.xyz.norm();
-        if (range < .5 || range > 30.) continue;
-        Cell cell{static_cast<long long>(std::floor(point.xyz.x() / kVoxelSize)),
-                  static_cast<long long>(std::floor(point.xyz.y() / kVoxelSize)),
-                  static_cast<long long>(std::floor(point.xyz.z() / kVoxelSize))};
-        auto found = cells.find(cell);
-        if (found == cells.end() || point.id < found->second.id) cells[cell] = point;
-    }
-    std::vector<std::pair<Cell, RawPoint>> ordered(cells.begin(), cells.end());
-    std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
-        const auto ha = cell_hash(a.first), hb = cell_hash(b.first);
-        return ha == hb ? a.first < b.first : ha < hb;
-    });
-    Cloud result;
-    for (std::size_t i = 0; i < std::min(kMaximumPoints, ordered.size()); ++i)
-        result.push_back(ordered[i].second);
-    return result;
+unsigned group(const Cell& c) {
+    const auto mix=[](std::uint64_t x) {x^=x>>30;x*=0xbf58476d1ce4e5b9ULL;x^=x>>27;x*=0x94d049bb133111ebULL;return x^(x>>31);};
+    return (mix(std::get<0>(c))^mix(std::get<1>(c)+173)^mix(std::get<2>(c)+371))%4;
 }
-
-std::pair<std::size_t, double> closest(const Cloud& cloud, const Eigen::Vector3d& point) {
-    std::size_t index = 0;
-    double distance = std::numeric_limits<double>::infinity();
-    for (std::size_t i = 0; i < cloud.size(); ++i) {
-        const double d = (point - cloud[i].xyz).squaredNorm();
-        if (d < distance) { distance = d; index = i; }
-    }
-    return {index, distance};
-}
-
-Cloud transformed(const Cloud& cloud, const Pose& pose) {
-    Cloud result;
-    result.reserve(cloud.size());
-    for (const auto& point : cloud) result.push_back({point.id, pose.transformFrom(point.xyz)});
-    return result;
-}
-
-struct Pairing { std::size_t first = 0, second = 0; double squared_distance = 0.; };
-std::vector<Pairing> correspondences(const Cloud& first, const Cloud& second, const Pose& pose) {
-    if (first.empty() || second.empty()) return {};
-    const Cloud moved = transformed(second, pose);
-    std::vector<std::size_t> reverse(first.size());
-    for (std::size_t i = 0; i < first.size(); ++i) reverse[i] = closest(moved, first[i].xyz).first;
-    std::vector<Pairing> result;
-    for (std::size_t j = 0; j < moved.size(); ++j) {
-        const auto match = closest(first, moved[j].xyz);
-        if (reverse[match.first] == j && match.second < kCorrespondenceDistance * kCorrespondenceDistance)
-            result.push_back({match.first, j, match.second});
-    }
-    return result;
-}
-
-// Profile objective: re-associate for EVERY evaluation, including all mixed
-// finite differences. Equal source/target directions reduce sampling asymmetry.
-// Trimming is a declared robust point-set objective, not a covariance formula.
-double profile_cost(const Cloud& first, const Cloud& second, const Pose& pose, double sigma) {
-    if (first.empty() || second.empty()) return std::numeric_limits<double>::infinity();
-    const Cloud moved = transformed(second, pose);
-    const auto directed = [](const Cloud& reference, const Cloud& query) {
-        std::vector<double> distances;
-        std::size_t supported = 0;
-        for (const auto& point : query) {
-            const double distance = closest(reference, point.xyz).second;
-            if (distance < kCorrespondenceDistance * kCorrespondenceDistance) ++supported;
-            distances.push_back(std::min(distance, kCorrespondenceDistance * kCorrespondenceDistance));
+Cloud select(const Cloud& input,std::size_t residue,const Options& options,const Pose& body_lidar) {
+    std::map<Cell,RawPoint> voxels;std::set<std::size_t> ids;
+    for(const auto& p:input) {
+        if(p.id%4!=residue||!p.xyz.allFinite())continue;
+        if(!ids.insert(p.id).second)throw std::invalid_argument("duplicate scan raw ID");
+        if(p.xyz.norm()<.5||p.xyz.norm()>30.)continue;
+        if(options.scan_front_filter) {
+            const auto body=body_lidar.transformFrom(p.xyz);
+            if(body.x()>2.&&body.x()<12.&&std::abs(body.y())<1.3&&body.z()>.35)continue;
         }
-        if (supported < kMinimumPairs || supported < .65 * query.size())
-            return std::numeric_limits<double>::infinity();
-        std::sort(distances.begin(), distances.end());
-        const std::size_t count = std::max<std::size_t>(1, std::floor(kProfileTrimFraction * distances.size()));
-        return std::accumulate(distances.begin(), distances.begin() + count, 0.) / count;
-    };
-    const double a = directed(first, moved), b = directed(moved, first);
-    return .25 * kEffectiveBlocks * (a + b) / (sigma * sigma);
+        const auto c=cell(p.xyz,.12);auto found=voxels.find(c);
+        if(found==voxels.end()||p.id<found->second.id)voxels[c]=p;
+    }
+    Cloud output;for(const auto& item:voxels)output.push_back(item.second);return output;
 }
-
-struct Registration { Pose pose; std::size_t pairs = 0; double cost = 0.; bool valid = false; };
-Registration register_points(const Cloud& first, const Cloud& second, const Pose& initial,
-                             const Options& options) {
-    Registration result{initial, 0, 0., false};
-    const Vec6 scale = scale_vector(options);
-    const double sigma = std::max(.03, options.range_floor);
-    double current = profile_cost(first, second, result.pose, sigma);
-    if (!std::isfinite(current)) return result;
-    for (int iteration = 0; iteration < 25; ++iteration) {
-        const auto pairs = correspondences(first, second, result.pose);
-        if (pairs.size() < kMinimumPairs) return result;
-        result.pairs = pairs.size(); result.valid = true;
-        Mat6 H = Mat6::Zero(); Vec6 gradient = Vec6::Zero();
-        const Eigen::Matrix3d R = result.pose.rotation().matrix();
-        for (const auto& pair : pairs) {
-            const auto& source = second[pair.second].xyz;
-            const Eigen::Vector3d residual = result.pose.transformFrom(source) - first[pair.first].xyz;
-            Eigen::Matrix<double, 3, 6> J;
-            J.leftCols<3>() = -R * skew(source); J.rightCols<3>() = R;
-            J *= scale.asDiagonal();
-            const double weight = std::min(1., sigma / std::max(sigma, residual.norm()));
-            H.noalias() += weight * J.transpose() * J;
-            gradient.noalias() += weight * J.transpose() * residual;
-        }
-        // Numerical regularization here is only for finding a local mean.
-        H.diagonal().array() += std::max(1e-12, H.trace() * 1e-8);
-        Vec6 step = -H.ldlt().solve(gradient);
-        if (!step.allFinite()) { result.valid = false; break; }
-        if (step.norm() > 4.) step *= 4. / step.norm();
-        bool accepted = false;
-        for (int retry = 0; retry < 8; ++retry) {
-            const Pose candidate = result.pose.compose(Pose::Expmap(scale.cwiseProduct(step)));
-            const double cost = profile_cost(first, second, candidate, sigma);
-            if (std::isfinite(cost) && cost <= current + 1e-12) {
-                result.pose = candidate; current = cost; accepted = true; break;
+class Index {
+    std::vector<double> storage;
+    cvflann::Matrix<double> points;
+    mutable cvflann::KDTreeSingleIndex<cvflann::L2<double>> tree;
+    static std::vector<double> coordinates(const Cloud& c) {
+        std::vector<double> a;for(const auto& p:c)for(int k=0;k<3;++k)a.push_back(p.xyz[k]);return a;
+    }
+public:
+    explicit Index(const Cloud& c):storage(coordinates(c)),points(storage.data(),c.size(),3),
+        tree(points,cvflann::KDTreeSingleIndexParams(12)){tree.buildIndex();}
+    std::vector<std::pair<int,double>> nearest(const Eigen::Vector3d& p,int count=1) const {
+        std::vector<int> ids(count);std::vector<double> ds(count);double xyz[3]{p.x(),p.y(),p.z()};
+        cvflann::Matrix<double> query(xyz,1,3),distances(ds.data(),1,count);
+        cvflann::Matrix<int> indices(ids.data(),1,count);
+        tree.knnSearch(query,indices,distances,count,cvflann::SearchParams(-1,0.,true));
+        std::vector<std::pair<int,double>> out;for(int i=0;i<count;++i)out.emplace_back(ids[i],ds[i]);return out;
+    }
+};
+struct Normal {Eigen::Vector3d center=Eigen::Vector3d::Zero(),normal=Eigen::Vector3d::Zero();bool valid=false;};
+// Temporary local tangent estimates, never shared surface variables. Increase
+// neighbourhood size until two genuinely 2-D supports agree; a scan line alone
+// cannot define a normal. No world-up or roll/pitch axis is assumed.
+std::vector<Normal> normals(const Cloud& cloud,const Index& index) {
+    std::vector<Normal> out(cloud.size());
+    for(std::size_t i=0;i<cloud.size();++i) {
+        const auto near=index.nearest(cloud[i].xyz,std::min<int>(128,cloud.size()));
+        Normal previous;
+        for(int k:{12,24,48,96,128}) {
+            if(k>static_cast<int>(near.size())||near[k-1].second>1.8*1.8)break;
+            Eigen::Vector3d center=Eigen::Vector3d::Zero();
+            for(int j=0;j<k;++j)center+=cloud[near[j].first].xyz;center/=k;
+            Eigen::Matrix3d cov=Eigen::Matrix3d::Zero();
+            for(int j=0;j<k;++j){const auto d=(cloud[near[j].first].xyz-center).eval();cov.noalias()+=d*d.transpose()/k;}
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov);
+            if(eig.info()!=Eigen::Success)continue;
+            const auto e=eig.eigenvalues();
+            if(e[1]<.003||e[1]<.03*e[2]||e[0]>.08*e[1])continue;
+            Normal current{center,eig.eigenvectors().col(0),true};
+            if(previous.valid&&std::abs(previous.normal.dot(current.normal))>.985&&
+               std::abs(previous.normal.dot(current.center-previous.center))<.03) {
+                out[i]=current;break;
             }
-            step *= .5;
-        }
-        if (!accepted || step.norm() < 1e-5) break;
-    }
-    result.cost = current;
-    return result;
-}
-
-// A one-dimensional sampling neighbourhood cannot establish a surface normal.
-// This only vetoes insufficient sampling; its eigenvectors are never factors.
-bool spatial_support(const Cloud& cloud) {
-    if (cloud.size() < 2 * kMinimumPairs) return false;
-    std::size_t tested = 0, spread = 0;
-    for (std::size_t i = 0; i < cloud.size(); i += std::max<std::size_t>(1, cloud.size() / 48)) {
-        std::vector<std::pair<double, std::size_t>> neighbors;
-        for (std::size_t j = 0; j < cloud.size(); ++j)
-            neighbors.emplace_back((cloud[i].xyz - cloud[j].xyz).squaredNorm(), j);
-        const std::size_t count = std::min<std::size_t>(12, neighbors.size());
-        std::partial_sort(neighbors.begin(), neighbors.begin() + count, neighbors.end());
-        Eigen::Vector3d center = Eigen::Vector3d::Zero();
-        for (std::size_t k = 0; k < count; ++k) center += cloud[neighbors[k].second].xyz;
-        center /= count;
-        Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();
-        for (std::size_t k = 0; k < count; ++k) {
-            const Eigen::Vector3d delta = cloud[neighbors[k].second].xyz - center;
-            covariance.noalias() += delta * delta.transpose();
-        }
-        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(covariance, Eigen::EigenvaluesOnly);
-        if (eig.info() != Eigen::Success) continue;
-        ++tested;
-        if (eig.eigenvalues()[2] > 1e-8 && eig.eigenvalues()[1] > .05 * eig.eigenvalues()[2]) ++spread;
-    }
-    return tested >= 12 && spread >= .6 * tested;
-}
-
-Mat6 profile_hessian(const Cloud& first, const Cloud& second, const Pose& pose,
-                     const Options& options, double radius) {
-    const Vec6 scale = scale_vector(options);
-    const auto f = [&](const Vec6& q) {
-        return profile_cost(first, second, pose.compose(Pose::Expmap(scale.cwiseProduct(q))),
-                            std::max(.03, options.range_floor));
-    };
-    const double zero = f(Vec6::Zero());
-    Mat6 H = Mat6::Zero();
-    for (int i = 0; i < 6; ++i) {
-        Vec6 a = Vec6::Zero(); a[i] = radius;
-        H(i,i) = (f(a) + f(-a) - 2. * zero) / (radius * radius);
-        for (int j = 0; j < i; ++j) {
-            Vec6 b = Vec6::Zero(); b[j] = radius;
-            H(i,j) = H(j,i) = (f(a+b) - f(a-b) - f(-a+b) + f(-a-b)) / (4. * radius * radius);
+            previous=current;
         }
     }
-    return H;
+    return out;
 }
-
-unsigned block(const Eigen::Vector3d& p) {
-    Cell cell{static_cast<long long>(std::floor(p.x() / .75)),
-              static_cast<long long>(std::floor(p.y() / .75)),
-              static_cast<long long>(std::floor(p.z() / .75))};
-    return static_cast<unsigned>(cell_hash(cell) % 4);
+struct Surface {
+    Cloud points;Index index;std::vector<Normal> tangent;
+    explicit Surface(Cloud c):points(std::move(c)),index(points),tangent(normals(points,index)){}
+};
+struct Associations {
+    std::vector<IcpCorrespondence> rows;
+    double first_support=0.,second_support=0.;bool valid=false;
+};
+struct SpatialGroups {
+    Pose initial,body_lidar;
+    Eigen::Vector2d split=Eigen::Vector2d::Zero();
+    Eigen::Vector3d position(const IcpCorrespondence& row) const {
+        // Both directions are expressed in the FIRST scan's reference body.
+        // The fixed initial transform keeps a probe from changing its groups.
+        return body_lidar.transformFrom(row.reverse?row.point:initial.transformFrom(row.point));
+    }
+    SpatialGroups(const std::vector<IcpCorrespondence>& rows,const Pose& pose,const Pose& extrinsic)
+        :initial(pose),body_lidar(extrinsic) {
+        std::array<std::vector<double>,2> coordinates;
+        for(const auto& row:rows) {
+            const auto p=position(row);
+            for(int axis=0;axis<2;++axis)coordinates[axis].push_back(p[axis]);
+        }
+        for(int axis=0;axis<2;++axis)if(!coordinates[axis].empty()) {
+            auto& values=coordinates[axis];std::sort(values.begin(),values.end());
+            const std::size_t middle=values.size()/2;
+            split[axis]=values.size()%2?values[middle]:.5*(values[middle-1]+values[middle]);
+        }
+    }
+    void assign(std::vector<IcpCorrespondence>& rows) const {
+        for(auto& row:rows) {
+            const auto p=position(row);
+            row.group=(p.x()>=split.x()?1u:0u)+(p.y()>=split.y()?2u:0u);
+        }
+    }
+};
+Associations associate(const Surface& first,const Surface& second,const Pose& pose,const Options& o) {
+    Associations out;std::map<Cell,int> counts;std::vector<Cell> blocks;
+    const auto inverse=pose.inverse();const double sigma=std::max(.03,o.range_floor);
+    int supported_a=0,supported_b=0;
+    for(int direction=0;direction<2;++direction) {
+        const auto& query=direction?first:second;const auto& reference=direction?second:first;
+        for(const auto& p:query.points) {
+            const auto transformed=direction?inverse.transformFrom(p.xyz):pose.transformFrom(p.xyz);
+            const auto closest=reference.index.nearest(transformed)[0];
+            if(closest.second>match_distance*match_distance)continue;
+            (direction?supported_a:supported_b)++;
+            const auto& tangent=reference.tangent[closest.first];if(!tangent.valid)continue;
+            const double r=tangent.normal.dot(transformed-tangent.center)/sigma;
+            if(std::abs(r)>6.)continue;
+            const auto block=cell(direction?p.xyz:transformed,.75);
+            const double robust=std::min(1.,o.huber/std::max(1e-12,std::abs(r)));
+            out.rows.push_back({p.xyz,tangent.center,tangent.normal,std::sqrt(robust)/sigma,bool(direction),group(block)});
+            blocks.push_back(block);++counts[block];
+        }
+    }
+    out.first_support=double(supported_a)/first.points.size();out.second_support=double(supported_b)/second.points.size();
+    for(std::size_t k=0;k<out.rows.size();++k)out.rows[k].sqrt_weight*=std::sqrt(std::min(1.,4./counts[blocks[k]]));
+    out.valid=out.rows.size()>=minimum_pairs&&counts.size()>=4&&out.first_support>=.35&&out.second_support>=.35;
+    return out;
 }
-
-Cloud without_block(const Cloud& input, unsigned excluded, const Pose& common_from_input) {
-    Cloud output;
-    for (const auto& point : input)
-        if (block(common_from_input.transformFrom(point.xyz)) != excluded) output.push_back(point);
-    return output;
+std::pair<Eigen::VectorXd,Eigen::MatrixXd> raw_residual(const std::vector<IcpCorrespondence>& rows,const Pose& pose,bool derivatives) {
+    Eigen::VectorXd r(rows.size());Eigen::MatrixXd j=Eigen::MatrixXd::Zero(rows.size(),6);
+    const auto R=pose.rotation().matrix();const auto inverse=pose.inverse();
+    for(std::size_t k=0;k<rows.size();++k) {
+        const auto& p=rows[k];const auto transformed=p.reverse?inverse.transformFrom(p.point):pose.transformFrom(p.point);
+        r[k]=p.sqrt_weight*p.normal.dot(transformed-p.center);
+        if(derivatives) {
+            Eigen::Matrix<double,3,6> derivative;
+            if(p.reverse){derivative.leftCols<3>()=skew(transformed);derivative.rightCols<3>()=-Eigen::Matrix3d::Identity();}
+            else{derivative.leftCols<3>()=-R*skew(p.point);derivative.rightCols<3>()=R;}
+            j.row(k)=p.sqrt_weight*p.normal.transpose()*derivative;
+        }
+    }
+    return {r,j};
+}
+Mat6 inverse_information(const Mat6& h,const Options& o) {
+    Eigen::SelfAdjointEigenSolver<Mat6> e(h);Mat6 inverse=Mat6::Zero();
+    const double threshold=std::max(o.rank_absolute,.001*std::max(0.,e.eigenvalues().maxCoeff()));
+    for(int k=0;k<6;++k)if(e.eigenvalues()[k]>threshold)
+        inverse.noalias()+=e.eigenvectors().col(k)*e.eigenvectors().col(k).transpose()/e.eigenvalues()[k];
+    return inverse;
 }
 } // namespace
 
-ScanConstraint scan_constraint(const std::vector<RawPoint>& first,
-    const std::vector<RawPoint>& second, const Pose& initial, const Options& options) {
-    if (!(options.rotation_scale > 0.) || !(options.translation_scale > 0.) || !(options.range_floor > 0.))
-        throw std::invalid_argument("positive scan scales and range floor required");
-    ScanConstraint result;
-    result.measurement = initial;
-    result.reason = "insufficient_scan_support";
-    const Cloud target = select_pool(first, 3), source = select_pool(second, 1);
-    for (const auto& p : target) result.first_ids.push_back(p.id);
-    for (const auto& p : source) result.second_ids.push_back(p.id);
-    if (target.size() < 2*kMinimumPairs || source.size() < 2*kMinimumPairs) return result;
-    if (!spatial_support(target) || !spatial_support(source)) {
-        result.reason = "line_or_strip_sampling_unsupported"; return result;
-    }
-    const auto registration = register_points(target, source, initial, options);
-    result.measurement = registration.pose; result.pairs = registration.pairs; result.cost = registration.cost;
-    if (!registration.valid) { result.reason = "registration_no_overlap"; return result; }
-    std::array<Mat6, 3> profiles;
-    const std::array<double, 3> radii{1., 2., 3.5};
-    for (std::size_t k = 0; k < profiles.size(); ++k) {
-        profiles[k] = profile_hessian(target, source, result.measurement, options, radii[k]);
-        if (!profiles[k].allFinite()) { result.reason = "profile_outside_overlap"; return result; }
-    }
-    const Mat6 average = (profiles[0] + profiles[1] + profiles[2]) / 3.;
-    Eigen::SelfAdjointEigenSolver<Mat6> eig(average);
-    if (eig.info() != Eigen::Success) { result.reason = "profile_eigendecomposition_failed"; return result; }
-    result.eigenvalues = eig.eigenvalues();
-    const Vec6 scale = scale_vector(options);
-    std::array<Vec6, 4> block_changes;
-    std::array<Mat6, 4> block_profiles;
-    for (unsigned group = 0; group < 4; ++group) {
-        const auto a = without_block(target, group, Pose());
-        const auto b = without_block(source, group, result.measurement);
-        if (a.size() + 8 > target.size() || b.size() + 8 > source.size()) {
-            result.reason = "insufficient_independent_spatial_blocks"; return result;
-        }
-        const auto subset = register_points(a, b, result.measurement, options);
-        if (!subset.valid) { result.reason = "block_registration_failed"; return result; }
-        block_changes[group] = Pose::Logmap(result.measurement.between(subset.pose)).cwiseQuotient(scale);
-        // Use the same tangent origin as the complete profile. Comparing each
-        // subset's own eigenvectors would hide a shifted mean or changed axis.
-        block_profiles[group] = profile_hessian(a, b, result.measurement, options, 2.);
-        if (!block_profiles[group].allFinite()) {
-            result.reason = "block_profile_outside_overlap"; return result;
-        }
-    }
-    std::vector<Vec6> directions;
-    std::vector<double> weights;
-    result.profile_consistency = 1.; result.block_consistency = 0.;
-    const double maximum = std::max(0., eig.eigenvalues().maxCoeff());
-    for (int k = 0; k < 6; ++k) {
-        if (eig.eigenvalues()[k] <= std::max(.05, .08 * maximum)) continue;
-        const Vec6 direction = eig.eigenvectors().col(k);
-        double smallest = std::numeric_limits<double>::infinity(), largest = 0.;
-        for (const auto& H : profiles) {
-            const double curvature = direction.dot(H * direction);
-            smallest = std::min(smallest, curvature); largest = std::max(largest, curvature);
-        }
-        if (!(smallest > .05) || smallest < .45 * largest) continue;
-        bool stable_direction = true;
-        for (const auto& H : block_profiles) {
-            const double curvature = direction.dot(H * direction);
-            Eigen::SelfAdjointEigenSolver<Mat6> subset_eig(H);
-            if (subset_eig.info() != Eigen::Success || curvature < .5 * smallest || curvature > 2. * largest) {
-                stable_direction = false; break;
-            }
-            double weak_projection = 0.;
-            const double threshold = std::max(.05, .08*subset_eig.eigenvalues().maxCoeff());
-            for (int j=0; j<6; ++j)
-                if (subset_eig.eigenvalues()[j] <= threshold)
-                    weak_projection += std::pow(direction.dot(subset_eig.eigenvectors().col(j)), 2);
-            if (weak_projection > .1) { stable_direction = false; break; }
-        }
-        if (!stable_direction) continue;
-        double instability = 0., variance = 0.;
-        for (const auto& change : block_changes) {
-            const double v = direction.dot(change);
-            instability = std::max(instability, std::abs(v)); variance += v*v / block_changes.size();
-        }
-        if (instability > .5) continue;
-        // A second low-cost basin after re-registration indicates an ambiguous
-        // displacement, even when a local finite-difference curvature is large.
-        bool recovered = true;
-        for (const double sign : {-1., 1.}) {
-            const Pose perturbed = result.measurement.compose(Pose::Expmap(scale.cwiseProduct(sign*4.*direction)));
-            const auto again = register_points(target, source, perturbed, options);
-            if (!again.valid) { recovered = false; break; }
-            const Vec6 change = Pose::Logmap(result.measurement.between(again.pose)).cwiseQuotient(scale);
-            if (std::abs(direction.dot(change)) > .5) { recovered = false; break; }
-        }
-        if (!recovered) continue;
-        directions.push_back(direction);
-        // Cap by held-out dispersion plus an explicit uncalibrated floor. This
-        // does not turn the conditional curvature into a calibrated covariance.
-        weights.push_back(std::min(smallest, 1. / (.25 + variance)));
-        result.profile_consistency = std::min(result.profile_consistency, smallest / largest);
-        result.block_consistency = std::max(result.block_consistency, instability);
-    }
-    result.sqrt_information.resize(directions.size(), 6);
-    for (std::size_t i = 0; i < directions.size(); ++i)
-        result.sqrt_information.row(i) = std::sqrt(weights[i]) * directions[i].cwiseQuotient(scale).transpose();
-    if (directions.empty()) {
-        result.profile_consistency = 0.; result.reason = "no_stable_scan_direction";
-    } else {
-        result.reason = "supported_partial_scan_motion";
-    }
-    return result;
+std::pair<Eigen::VectorXd,Eigen::MatrixXd> icp_residual(const ScanConstraint& factor,const Pose& relative,bool derivatives) {
+    if(factor.projection.cols()!=static_cast<int>(factor.correspondences.size()))throw std::invalid_argument("ICP projection/correspondence mismatch");
+    const auto raw=raw_residual(factor.correspondences,relative,derivatives);
+    return {factor.projection*raw.first,factor.projection*raw.second};
 }
 
-bool scan_domain_valid(const ScanConstraint& constraint, const std::vector<Pose>& poses,
-    const Calibration& calibration, const std::vector<Packet>& packets, const Options& options) {
-    if (constraint.sqrt_information.rows() == 0) return true;
-    if (constraint.first < 0 || constraint.second < 0 ||
-        static_cast<std::size_t>(constraint.first) >= packets.size() ||
-        static_cast<std::size_t>(constraint.second) >= packets.size()) return false;
-    try {
-        const Pose a = timed_pose(poses, constraint.first_support).compose(calibration.body_lidar);
-        const Pose b = timed_pose(poses, constraint.second_support).compose(calibration.body_lidar);
-        const Pose relative = a.between(b);
-        const Vec6 delta = Pose::Logmap(constraint.measurement.between(relative)).cwiseQuotient(scale_vector(options));
-        if (!delta.allFinite() || delta.norm() > 6.) return false;
-        const Cloud first = select_pool(packets[constraint.first].points, 3);
-        const Cloud second = select_pool(packets[constraint.second].points, 1);
-        const double cost = profile_cost(first, second, relative, std::max(.03, options.range_floor));
-        return std::isfinite(cost) && cost <= constraint.cost + std::max(4., .5 * constraint.cost);
-    } catch (const std::exception&) { return false; }
+ScanConstraint associate_scan(const Cloud& first,const Cloud& second,const Pose& initial,const Options& o,const Pose& body_lidar) {
+    if(o.rotation_scale<=0||o.translation_scale<=0||o.range_floor<=0||o.scan_variance_floor<0||!std::isfinite(o.scan_variance_floor))throw std::invalid_argument("invalid scan uncertainty scales");
+    ScanConstraint out;out.reference_pose=initial;out.reason="insufficient_scan_support";out.projection.resize(0,0);
+    auto a=select(first,3,o,body_lidar),b=select(second,1,o,body_lidar);out.first_points=a.size();out.second_points=b.size();
+    for(const auto& p:a)out.first_ids.push_back(p.id);
+    for(const auto& p:b)out.second_ids.push_back(p.id);
+    if(a.size()<minimum_pairs||b.size()<minimum_pairs)return out;
+    const Surface target(std::move(a)),source(std::move(b));auto associations=associate(target,source,initial,o);
+    std::optional<SpatialGroups> spatial_groups;
+    if(o.scan_spatial_groups) {
+        spatial_groups.emplace(associations.rows,initial,body_lidar);
+        spatial_groups->assign(associations.rows);
+    }
+    out.initial_support_first=associations.first_support;out.initial_support_second=associations.second_support;
+    out.correspondences=associations.rows;out.pairs=associations.rows.size();out.projection.resize(0,out.pairs);
+    const auto raw=raw_residual(out.correspondences,initial,true);const Vec6 d=scales(o);
+    const Eigen::MatrixXd j=raw.second*d.asDiagonal();const Mat6 h=j.transpose()*j;const Vec6 g=j.transpose()*raw.first;
+    std::array<Mat6,4> block_h;std::array<Vec6,4> block_g;
+    for(int k=0;k<4;++k){block_h[k]=Mat6::Zero();block_g[k]=Vec6::Zero();}
+    for(std::size_t k=0;k<out.pairs;++k) {
+        const int block=out.correspondences[k].group;const Vec6 row=j.row(k).transpose();
+        block_h[block].noalias()+=row*row.transpose();block_g[block].noalias()+=row*raw.first[k];
+        out.group_weights[block]+=std::pow(out.correspondences[k].sqrt_weight,2);
+    }
+    for(int block=0;block<4;++block) {
+        Eigen::SelfAdjointEigenSolver<Mat6> e(block_h[block]);
+        const double threshold=std::max(o.rank_absolute,.001*std::max(0.,e.eigenvalues().maxCoeff()));
+        out.group_ranks[block]=(e.eigenvalues().array()>threshold).count();
+    }
+    if(!associations.valid){out.reason="insufficient_valid_icp_normals_or_overlap";return out;}
+    Eigen::SelfAdjointEigenSolver<Mat6> eig(h);out.eigenvalues=eig.eigenvalues();
+    const double threshold=std::max(o.rank_absolute,.001*std::max(0.,eig.eigenvalues().maxCoeff()));
+    out.geometric_rank=(eig.eigenvalues().array()>threshold).count();const Vec6 full_step=-inverse_information(h,o)*g;
+    std::vector<Eigen::RowVectorXd> projection;
+    for(int k=0;k<6;++k) {
+        const double value=eig.eigenvalues()[k];if(value<=threshold)continue;
+        const Vec6 u=eig.eigenvectors().col(k);double variance=0.,maximum=0.;bool stable=true;
+        for(int group=0;group<4;++group) {
+            const Mat6 sub=h-block_h[group];const Mat6 inverse=inverse_information(sub,o);
+            if((u-inverse*sub*u).squaredNorm()>.1||u.dot(sub*u)<.2*value)stable=false;
+            const double change=u.dot(-inverse*(g-block_g[group])-full_step);
+            variance+=.75*change*change;maximum=std::max(maximum,std::abs(change));
+        }
+        out.block_consistency=std::max(out.block_consistency,maximum);
+        // Reassociate at nearby hypotheses, then evaluate their evidence back
+        // at the SAME current pose. There is no independent ICP pose fit.
+        for(double sign:{-1.,1.}) {
+            auto probe=associate(target,source,initial.compose(Pose::Expmap(d.cwiseProduct(sign*2.*u))),o);
+            if(spatial_groups)spatial_groups->assign(probe.rows);
+            if(!probe.valid){stable=false;continue;}
+            const auto tested=raw_residual(probe.rows,initial,true);
+            const Eigen::MatrixXd a=tested.second*d.asDiagonal();const Mat6 ph=a.transpose()*a;
+            if(u.dot(ph*u)<.2*value){stable=false;continue;}
+            const double change=u.dot(-inverse_information(ph,o)*(a.transpose()*tested.first)-full_step);
+            maximum=std::max(maximum,std::abs(change));variance+=.5*change*change;
+            out.association_consistency=std::max(out.association_consistency,std::abs(change));
+        }
+        if(!stable||maximum>.5){++out.direction_support_rejections;continue;}
+        // Use the same empirical solution-disagreement model as the visual
+        // source. A fixed variance floor is an explicit ablation, not an
+        // unconditional per-mode information ceiling applied only to LiDAR.
+        const double retained=1./(1.+value*(o.scan_variance_floor+variance));
+        projection.push_back(std::sqrt(retained/value)*(j*u).transpose());
+    }
+    out.projection.resize(projection.size(),out.pairs);
+    for(std::size_t k=0;k<projection.size();++k)out.projection.row(k)=projection[k];
+    out.sqrt_information=out.projection*raw.second;
+    out.cost=.5*(out.projection*raw.first).squaredNorm();
+    out.reason=projection.empty()?"no_reliable_icp_direction":"direct_icp_directions";
+    return out;
 }
 } // namespace tracking

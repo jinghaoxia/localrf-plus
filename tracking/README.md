@@ -1,92 +1,136 @@
-# 视觉—LiDAR 因子图 tracking
+# 原始视觉／距离＋直接 ICP 因子图 tracking
 
-已实现无面片的 C++17 小窗口因子图 tracking，当前用于算法验证。真实序列验证结论见 [实验记录](../docs/tracking-results.md)，算法定义见 [设计文档](../docs/tracking-design.md)。神经辐射场代码独立，未改动。
+当前实现以五图像窗口的视觉重投影＋可靠径向距离为初值，在原始 V/R 与直接点到面 ICP 因子中联合优化六自由度位姿和路标。外层同时刷新距离与扫描关联，保留优化后的路标。设计见 [tracking-design.md](../docs/tracking-design.md)，本轮记录见 [最后一次短序列验证](../docs/tracking-final-attempt-2026-11-18.md)。代码可运行不等于已解决漂移。
+
+最后一轮 54 组有效短序列对照、504 次观测剖面和 9 个 CTest 已完成：存在局部倾斜收益，仍未获得稳定的位置/Z 改善。尤其是稳定而有偏的观测，当前方向检查仍不能可靠识别。保留为算法实验版本，不自动扩展长序列或继续调权重。
+
+旧的完整运行继续暂停：211 已完成前 3308 帧窗口检查，旧主轨迹覆盖 43.6%，223 未启动；不自动恢复。见 [历史暂停分析](../docs/tracking-paused-run-2026-11-18.md)。旧 profile 扫描模型已移除，历史输出仅供比较。
 
 ## 当前算法
 
-- 5 图像活动窗口，完整六自由度位姿与临时视觉路标；右乘 SE(3) 更新，原始第 0 帧 body 为世界系。
-- 独立角点/LK 像素构成重投影因子 V；可靠窄邻域 LiDAR 回波构成径向距离因子 R。无距离路标保留多视图三角化结果。
-- 扫描按真实时间双端插值，有界首端外推可关闭；前缀末端与移动窗口左端不外推。不重复上游扫描去畸变。
-- V/R 联合后，以路标雅可比列归一化 SVD 做残差空间消元；同时处理信息与梯度。无阻尼、无先验的信息谱及观测分组决定支持子空间，直接约束每次位姿步；路标共同回代、共同回溯。
-- 可选 L 为相邻扫描点集配准的部分运动因子。完整 6D 多尺度重关联、空间块留出检查通过后才保留方向；不是固定点对 Hessian，也没有法向因子或面片状态。**扫描默认关闭，需显式 `--scans 1` 做对照。**
-- 原始回波池分开：R 用偶数 ID；L 边的第一扫描用 `id%4==3`、第二扫描用 `id%4==1`，同一窗口不重复计同一回波。不建地图、边缘化先验或历史位姿因子。
+- 默认 `--scans 1 --ranges 1 --visual-motion raw --refresh-ranges 1`。源图用独立角点/LK 像素和可靠稀疏径向距离提供米制运动；联合阶段继续优化原始观测，路标消元后按图像空间分组缩减不稳定信息。
+- 内层保留 2 px 距离关联有效域；外层重新选择 R，失效时只移除该 R，保留视觉 track 与优化后的路标坐标。`no_valid_descent_step` 允许进入下一次外层重关联，不被改写成收敛。刷新不意味着删除全部有效域限制。
+- 视觉运动因子保留窗口交叉信息、剩余梯度及源图距离关联有效域；有效域只检查适用范围，不重复加入残差。`translation/xy` 消去不采用的旋转/Z 不确定性，不把它们固定为已知。原始 V/R 与压缩因子互斥，避免重复计数。
+- ICP 直接计算当前联合位姿的双向点到面残差，不再独立注册成一条位姿测量。自适应邻域需二维支撑及跨尺度一致法向；临时法向不是共享面片变量。几何谱、空间留出及扰动重关联筛选方向，联合更新后重新关联，每个保留模式单独 Huber。
+- `--scan-variance-floor 0.04` 保留原保守信息上限；`0` 是取消人工上限、仅保留经验离散的消融，不代表测得了可靠协方差。`--scan-front-filter 1` 可单独测试 Python 估计器已有的 body 系前方框排除，默认关闭；它不是语义/动态目标检测。
+- `--scan-spatial-groups 1` 将 ICP 留出组由交错 hash 改为第一扫描 body XY 连续四区，默认关闭。它检验区域间一致性，不能检测所有区域共享的偏差，也可能丢弃仅由单区提供的真实信息。
+- 两种信息在相同归一化位姿切空间融合，保留旋转和平移耦合。只在双方支持空间交集中检查冲突；无法区分错误来源时限制冲突组合，保留其他受支持方向。
+- 源图的信息、梯度、路标回代及回溯接受目标使用同一个方向滤波器。联合阶段每次线性化固定 IRLS 权重/滤波器，接受后刷新，不能把跨迭代 cost 解释为固定目标曲线。
+- 坏路标局部移除，无可靠方向的 ICP 不建边；扫描不再通过一个整图有效域门槛阻断视觉。前端失败本身也不再直接否决图中可用信息。
+- 保持真实图像/扫描异步时间、外参杆臂、原始第 0 帧 body 世界系和米制。扫描已上游去畸变到 `lidar_utc_us`，不重复去畸变。
+- 无 IMU、共享面片、地图、边缘化、历史位姿先验、固定高度或零倾角假设。神经辐射场代码独立。
 
-弱方向不更新仅表示依赖初值，不能解释为运动为零或轨迹正确。误差权重与支持阈值仍是算法验证设置，不是经统计标定的置信区间。
+方向稳定性和信息 floor 是实验设置，不是标定协方差；一致的共同偏差仍可能漏检。共同弱方向保留初值只表示没有修正证据，不代表运动为零。单方可用也不保证完整六自由度和尺度可观测。
 
-## 构建与 CPU 测试
+## 构建与测试
 
-依赖：C++17、CMake、Eigen3、GTSAM、OpenCV（core/imgproc/imgcodecs/video/calib3d/features2d/flann）、yaml-cpp；评价测试还需 Python、NumPy、SciPy。GTSAM 提供 SE(3) 流形，显式因子及小窗口求解器在本目录实现。
-
-正常安装依赖后，从仓库根目录：
+依赖 C++17、CMake、Eigen3、GTSAM、OpenCV（core/imgproc/imgcodecs/video/calib3d/features2d/flann）、yaml-cpp。独立评价测试需要 Python、NumPy、SciPy、PyYAML。
 
 ```bash
 cmake -S tracking -B tracking/build/directional -DCMAKE_BUILD_TYPE=Release \
   -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
-cmake --build tracking/build/directional -j 3
+cmake --build tracking/build/directional -j 2
 ctest --test-dir tracking/build/directional --output-on-failure
 ```
 
-本机本次使用 `/tmp/localrf-tracking-deps/prefix/usr` 内解包的 Ubuntu 依赖（GTSAM 4.2、OpenCV 4.10），未改系统包。使用该临时环境时，配置另加 `-DCMAKE_PREFIX_PATH=/tmp/localrf-tracking-deps/prefix/usr`，运行前设置：
+本机依赖暂存 `/tmp/localrf-tracking-deps/prefix/usr`；配置时增加 `-DCMAKE_PREFIX_PATH=/tmp/localrf-tracking-deps/prefix/usr`，运行前设置：
 
 ```bash
 export LD_LIBRARY_PATH=/tmp/localrf-tracking-deps/prefix/usr/lib/x86_64-linux-gnu:/tmp/localrf-tracking-deps/prefix/usr/lib/x86_64-linux-gnu/openblas-pthread
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 ```
 
-临时依赖重启后可能消失。旧 `build/batch/`、旧缓存或历史图片不属于本实现；不要用它们替代新构建。`scripts/estimate_pose.py` 不被调用，也不是兼容入口。
+临时依赖重启后可能消失。GTSAM 提供 SE(3) 流形；因子和方向求解在本目录实现，不调用旧 Python 估计器或兼容入口。
 
-## 运行短序列
+## 短序列与消融
 
-输入目录只读，必须包含矫正图像、已去畸变到 `lidar_utc_us` 的 XYZI PCD、`meta/pairs.csv`、`meta/calib.yaml`。`--end N` 是前 N 帧，输出目录必须尚不存在。
+输入只读：`images/`、`pcd/`、`meta/pairs.csv`、`meta/calib.yaml`。`--end` 右端不包含，输出必须为新目录。
 
 ```bash
 tracking/build/directional/tracking_cli \
-  --dataset-dir ./211 --end 31 --out /tmp/tracking_211_directional_NEW \
-  --mode directional --scans 0
+  --dataset-dir ./211 --end 31 --out /tmp/tracking_211_NEW
 ```
 
-用 `--mode plain` 关闭方向投影作普通联合优化对照；`--ranges 0` 仅关闭图优化 R，前端仍用 LiDAR 辅助初始尺度，**不是完整纯视觉里程计**。`--start-extrapolation 0` 关闭首端外推。完整参数见 `--help`。不自动扩展至 1000 帧。
-
-固定短窗消融使用相同前端初值与首次关联，关闭外循环，避免两种 tracking 历史改变因子集合：
+固定五帧窗口对照：
 
 ```bash
 tracking/build/directional/tracking_cli \
   --dataset-dir ./211 --end 25 --single-window-start 20 \
-  --outer-iterations 1 --mode directional --scans 1 \
-  --out /tmp/tracking_211_window_directional_NEW
+  --outer-iterations 2 --mode directional --scans 1 --ranges 1 \
+  --visual-motion raw --refresh-ranges 1 \
+  --out /tmp/tracking_211_window_NEW
 ```
 
-将 mode 改成 plain、scans 改成 0/1 得到 V+R 和 V+R+L 对照。普通求解还可加 `--step-reference /path/to/directional/windows.yaml`，按对应迭代的归一化步长上限与迭代数限制普通更新；它是“统一缩步”控制，不保证非线性回溯后的步长逐次相等。参考记录不能来自 GT。单窗只允许运行 2–8 帧，`diagnostic_window.tum` 保留原始世界系和原始时间，不重置片段首帧。
-
-## 输出与解释
-
-| 输出 | 含义 |
+| 对照 | 参数 |
 |---|---|
-| `manifest.yaml` | 数据、参数、坐标、时间与信息解释 |
-| `initial.tum`, `frontend.csv` | 前端初值与初始化状态；失败行可以只是数值预测 |
-| `trajectory.tum`, `status.csv` | 有支持的估计行及逐帧状态；无有效估计留缺口，部分支持行仍依赖初值 |
-| `diagnostic_all_states.tum` | 包含所有数值状态的诊断文件，不能当可靠完整轨迹 |
-| `windows.yaml` | 每窗初/末位姿、因子数量、谱、相邻相对运动支持、接受步/拒绝/停止原因 |
-| `window_*_information.csv`, `window_*_strong_basis.csv` | 原始物理切空间 Schur 信息及归一化支持方向 |
-| `pixels.csv`, `ranges.csv` | 原始视觉 track、回波 ID、真实时间支持、距离与噪声预算 |
-| `summary.yaml` | 覆盖、局部支持、累计未解决状态与运行时间 |
+| 原始 VR 图 | `--scans 0 --ranges 1 --visual-motion raw --refresh-ranges 1` |
+| 当前默认联合 | `--scans 1 --ranges 1 --visual-motion raw --refresh-ranges 1` |
+| 固定 R 关联对照 | 在 raw 配置上 `--refresh-ranges 0` |
+| 去掉人工 ICP 信息上限 | `--scan-variance-floor 0` |
+| 前景框过滤对照 | `--scan-front-filter 1`，框坐标为 body 系 |
+| 连续区域留出对照 | `--scan-spatial-groups 1`，其他阈值不变 |
+| 压缩完整运动对照 | `--scans 1 --ranges 1 --visual-motion full` |
+| 三维位移＋ICP | `--scans 1 --ranges 1 --visual-motion translation` |
+| 前一 body 系 XY 位移＋ICP | `--scans 1 --ranges 1 --visual-motion xy` |
+| 原始 V/R＋直接 ICP | `--scans 1 --ranges 1 --visual-motion raw` |
+| ICP 联合阶段单独求解 | `--scan-only 1`，仍用共同 V/R 源图初值 |
 
-`supported` 要求求解收敛且最新相邻运动有 6 个支持方向；`partial` 表示有接受更新或支持方向但尚不满足完整条件；初始化失败或无运动支持为 `unavailable`。标签是当前窗口条件下的判定，不是 GT 精度结论。窗口滚动不会把累计未解决状态重置为可靠。重叠窗口再次优化的旧帧保留其先前的保守状态，最终轨迹不是全局协方差估计。
+`--refresh-ranges` 只作用于 raw 非 scan-only 联合图，其他模式保持冻结的压缩源图，不动态刷新其 R。`--ranges 0` 可关闭米制距离因子，但前端仍用 LiDAR 辅助初始化。`plain` 只关闭联合阶段的视觉方向滤波/方向步限制；源图处理和 ICP 准入相同。单窗仅运行 2–8 帧；前缀只生成共同前端初值，图只求解所选窗口。所有对照均非纯视觉/纯激光启动。
 
-退出码：0 表示所有窗口累计通过本地支持检查；3 表示已完成诊断但存在部分/无支持窗口；2 表示参数、数据或执行错误。退出码 3 不等于崩溃，也不能宣称完整 tracking 通过。
+`--iterations 30 --outer-iterations 2 --seed 71` 为默认预算：源图最多 30 步，每个联合外层最多 30 步。本轮消融统一显式用外层 3 次。raw 外层刷新 R 与 ICP，不重置路标，也不引入历史信息；固定首次关联用 `--outer-iterations 1`。不自动运行 1000 帧或完整序列。
 
-仅独立离线评价器读 GT，不拟合姿态或尺度：
+## 时间支撑缺失时的前端 PnP 回退
+
+用 `--pnp-window-fallback 1` 启用，默认关闭。上一图像配对扫描缺少有效时间支撑时，前端按连续 LK 特征 ID 取本窗口内经直接 PnP 验证的米制点，再用当前像素求解 PnP。点的来源帧和扫描插值支撑都须在窗口内；回退使用一次不会延长深度寿命。米制点仅用于前端初始化。ICP、米制距离的 2 px 有效域和 0.75 s 时间间隔上限沿用原配置。
+
+`frontend.csv` 采用零基帧号。每帧记录首次直接尝试的跟踪数、时间支撑、投影回波数、已关联距离数和 PnP 候选数，并记录历史候选数、是否用回退成功初始化及最终 PnP 内点数。第 0 帧是坐标锚。
+
+实验模式 `--pnp-window-fallback 2` 在每个缺时间支撑的新帧到达时，用当前窗口的历史位姿和原回波重建 PnP 点，重新检查 2 px 有效域，并将成功估计的载体位姿直接送入窗口。与模式 1 共用独立前端预处理及普通帧的相邻初值增量。`initial.tum`、`frontend.csv` 仍描述预处理；空档处实际使用的候选数、内点数、初始化状态及相对原入窗候选的差见 `window_pnp.csv`，实际入窗位姿在 `windows.yaml` 的首轮 `input_poses` 中。重建不足时只传播运动预测。
+
+## 五帧两阶段实验模式
+
+`--mode two-stage` 共用原缓存 PnP 与 LK 前端。每步固定最多四个较早帧的状态，第五个槽位用于当前帧。各阶段分别管理自己的历史点云，按实际帧号过期。视觉阶段用 PnP 作初值，按扫描邻域与特征射线求交构建固定米制点，先拟合双向重投影，再用历史点云精修。最终阶段联合扫描点到面与有效视觉运动的前一载体系 XY 位移。单次扫描按上游参考时刻整体做异步位姿转换。第一幅图像的载体系为输出原点。
 
 ```bash
-.venv/bin/python tracking/tools/evaluate.py \
-  --initial /tmp/tracking_211_directional_NEW/initial.tum \
-  --estimate /tmp/tracking_211_directional_NEW/trajectory.tum \
-  --reference ./211/meta/gt_tum.txt --end 31 \
-  --out /tmp/tracking_211_directional_NEW/evaluation.json
+tracking/build/directional/tracking_cli --dataset-dir ./211 --end 31 \
+  --mode two-stage --window 5 --pnp-window-fallback 1 --out /tmp/211_two_stage_new
 ```
 
-评价显示缺失覆盖，路径比只在连续有效边上计算。主轨迹不完整或包含部分支持时，不能直接作为神经 BA 的可信初始化。短窗的独立局部运动误差应从窗口初/末位姿按同一首锚变换后比较，不能拿片段诊断轨迹冒充整序列改善。
+该模式的平面筛选、体素尺寸和求解预算取自两阶段设计；其视觉拟合使用原生 C++ Huber IRLS 和阻尼最小二乘。扫描正常配准失败且有有效视觉运动时，以该运动作备选初值再试一次。最终失败的帧只写入 `diagnostic_all_states.tum`，主轨迹包含首锚及通过扫描配准准入的帧。模式的退出码 0 表示全部扫描更新通过，3 表示存在仅供诊断的预测帧。
 
-## 源码
+`initial.tum` 是共享前端初值，`visual_trajectory.tum` 是第一阶段输出。`two_stage.csv` 给出逐帧实际使用的历史帧数、正反向像素数、XY 启用状态及最终配准结果。`planes.csv` 按尝试和迭代列出近邻数、通过几何筛选的对应数、实际参与数、单位法向二阶矩最小特征值占比和准入信息。`scan_attempts.csv` 单列每次最终扫描配准的接受或拒绝原因。两序列 31 帧的同前端对照见[实验报告](../logs/tracking-two-stage-31f-20261118/report.md)。
 
-`data.cpp` 管数据；`geometry.cpp` 管坐标/时间；`frontend.cpp` 管图像 track、距离联系与路标；`scan_constraint.cpp` 管可选扫描部分约束；`factors.cpp` 管因子及联合消元；`solver.cpp` 管方向求解；`apps/track.cpp` 为唯一估计入口。`tools/evaluate.py` 与估计器独立。
+## 输出与离线评价
+
+| 文件 | 含义 |
+|---|---|
+| `manifest.yaml` | schema 5、R 重关联、ICP 方差 floor/前景框/空间分组、源图/联合预算及时间/坐标 |
+| `initial.tum`, `frontend.csv` | 前端初值和初始化成功状态 |
+| `trajectory.tum`, `status.csv` | 导出与局部/累计支持状态，unavailable 留缺口 |
+| `diagnostic_all_states.tum` | 全部数值状态，含不可靠初值，不能作可靠完整轨迹 |
+| `diagnostic_window.tum` | 固定窗所有数值状态，不重置原始坐标 |
+| `windows.yaml` | 源图位姿/H/g/像素与距离误差、联合输入输出、运动因子、V/L 秩、冲突、ICP 关联及方向验证 |
+| `window_*_information.csv` | 经来源可靠性处理、但冲突投影前的条件位姿信息，无阻尼/先验 |
+| `window_*_strong_basis.csv` | 联合最终可更新方向，归一化坐标 |
+| `pixels.csv`, `ranges.csv` | 源图 R 记为 outer=-1，刷新后的 R 按 outer 记录；不得跨 outer 累加作独立观测 |
+| `summary.yaml` | 覆盖、停止状态和耗时 |
+
+压缩后的联合图不再含像素/R 原始残差，其 `pixel_rmse_px/range_rmse_m` 记为 null；源图实际误差在 `visual_source` 下，不能把 null 当成零。ICP 的 `association_pose` 只是建立对应时的位姿，没有独立估计的 ICP 测量。
+
+窗口报告增加 `range_owners_changed`、`ranges_before_refresh` 和 `association_rejections`。扫描报告的 `group_weights` 为各组实际 `sqrt_weight²` 之和，`group_ranks` 为各组归一化几何秩。owner 未变时 sigma 仍可能刷新；关联计数下降或换了因子集，不能仅凭 cost 下降宣称改善。各外层 cost 不直接可比。
+
+`supported` 要求联合求解收敛且最新相邻运动有六个支持方向；有源图/联合有效更新但未达到该条件标 `partial`，无有效支持标 `unavailable`。这些标签不等于 GT 精度。累计未解决方向不因换窗自动清零，重叠窗口更新过的旧帧仍保留到达时的保守状态。退出码 0 为累计支持，3 为带部分/缺失的诊断完成，2 为执行错误。
+
+固定窗评价：
+
+```bash
+.venv/bin/python tracking/tools/evaluate_window.py \
+  --run /tmp/tracking_211_window_NEW --reference ./211/meta/gt_tum.txt \
+  --out /tmp/tracking_211_window_NEW/evaluation.json
+```
+
+只去掉各方法声明的窗口首锚，置于共同 GT 首锚下，不拟合姿态或尺度。全部 core 状态的误差是窗口诊断，不代表全段有效轨迹覆盖。扫描参考来自图像 GT 的常扭量插值，属于近似。
+
+因果序列评价用 `tracking/tools/evaluate.py --initial .../initial.tum --estimate .../trajectory.tum --reference .../meta/gt_tum.txt --end 31 --out .../evaluation.json`。GT 仅显式离线评价读取；更小残差、更平滑、更多导出帧都不能代替真实误差改善。
+
+源码：`data.cpp` 数据、`geometry.cpp` 坐标/时间、`frontend.cpp` 像素/米制初始化、`motion_constraint.cpp` 视觉运动压缩、`scan_constraint.cpp` 直接 ICP、`factors.cpp` 因子与消元、`solver.cpp` 来源处理与方向求解、`apps/track.cpp` 唯一估计入口。

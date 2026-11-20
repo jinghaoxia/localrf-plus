@@ -50,45 +50,6 @@ std::vector<cv::Point2f> corners(const cv::Mat& image,const std::vector<cv::Poin
     }
     return result;
 }
-std::optional<Eigen::Vector3d> triangulate(const Track& track,const std::vector<Pose>& poses,
-                                        const Calibration& c) {
-    double best_angle=0.; std::size_t first=0,second=0;
-    for(std::size_t a=0;a<track.pixels.size();++a) for(std::size_t b=a+1;b<track.pixels.size();++b) {
-        const auto ray=[&](const Pixel& o) {
-            const Eigen::Vector3d v=c.K.inverse()*Eigen::Vector3d(o.uv.x(),o.uv.y(),1.);
-            return poses.at(o.frame).compose(c.body_camera).rotation().rotate(v.normalized());
-        };
-        const double angle=std::acos(std::clamp(ray(track.pixels[a]).dot(ray(track.pixels[b])),-1.,1.));
-        if(angle>best_angle) {best_angle=angle;first=a;second=b;}
-    }
-    if(best_angle<.008726646259971648) return {}; // 0.5 degree, no invented finite depth at zero parallax.
-    Eigen::Matrix4d A;
-    for(int k=0;k<2;++k) {
-        const auto& observation=track.pixels[k==0 ? first : second];
-        const Eigen::Vector3d ray=c.K.inverse()*Eigen::Vector3d(observation.uv.x(),observation.uv.y(),1.);
-        const Eigen::Matrix<double,3,4> camera=poses.at(observation.frame).compose(c.body_camera).inverse().matrix().topRows<3>();
-        A.row(2*k)=ray.x()*camera.row(2)-camera.row(0);
-        A.row(2*k+1)=ray.y()*camera.row(2)-camera.row(1);
-    }
-    Eigen::JacobiSVD<Eigen::Matrix4d> svd(A,Eigen::ComputeFullV);
-    const Eigen::Vector4d homogeneous=svd.matrixV().col(3);
-    if(std::abs(homogeneous.w())<1e-10) return {};
-    const Eigen::Vector3d point=homogeneous.head<3>()/homogeneous.w();
-    return point.allFinite() ? std::optional<Eigen::Vector3d>(point) : std::nullopt;
-}
-bool visible_landmark(const Eigen::Vector3d& point,const std::vector<Pixel>& pixels,
-                      const std::vector<Pose>& poses,const Calibration& c) {
-    if(!point.allFinite()) return false;
-    double sum=0.;
-    for(const auto& observation:pixels) {
-        const auto local=poses.at(observation.frame).compose(c.body_camera).transformTo(point);
-        if(!local.allFinite() || local.z()<=.1 || local.norm()>80.) return false;
-        const double error=(project(local,c.K)-observation.uv).norm();
-        if(!std::isfinite(error) || error>8.) return false;
-        sum+=error*error;
-    }
-    return std::sqrt(sum/pixels.size())<=4.;
-}
 } // namespace
 
 std::vector<std::optional<RangeObservation>> associate_ranges(
@@ -234,11 +195,12 @@ std::optional<Eigen::Vector3d> rebuild_history_point(const RangeObservation& r,
     return ray_sphere_point(poses.at(r.frame).compose(c.body_camera),r.pixel,c.K,center,r.range);
 }
 
-Frontend build_frontend(const Dataset& data,const Options& options,bool capture_history) {
+Frontend build_frontend(const Dataset& data,const Options& options,bool capture_history, bool stream) {
     if(options.max_features<12) throw std::invalid_argument("max_features must be at least 12");
     if(data.pairs.size()<2) throw std::invalid_argument("frontend requires at least two frames");
     cv::setRNGSeed(static_cast<int>(options.seed));
     Frontend front;
+    front.streamed = stream;
     const std::size_t count=data.pairs.size();
     front.initial.assign(count,Pose()); front.initialized.assign(count,false); front.pnp_inliers.assign(count,0);
     front.initialized[0]=true;
@@ -357,6 +319,10 @@ Frontend build_frontend(const Dataset& data,const Options& options,bool capture_
         front.initialized[frame]=initialized;
         if(!initialized && front.reason.empty()) front.reason="metric_initialization_failed_at_"+std::to_string(frame);
         active=std::move(current_good);active_ids=std::move(ids);append_corners(static_cast<int>(frame));
+        if (stream) {
+            front.packets[frame-1].image.release();
+            std::vector<RawPoint>().swap(front.packets[frame-1].points);
+        }
         std::cout<<"frontend "<<frame+1<<'/'<<count<<" tracks="<<previous_pixels.size()
                  <<" range_candidates="<<max_direct_candidates<<" history_candidates="<<stats.history_candidates<<" pnp="<<front.pnp_inliers[frame]
                  <<" initialized="<<initialized<<std::endl;
@@ -365,96 +331,4 @@ Frontend build_frontend(const Dataset& data,const Options& options,bool capture_
     return front;
 }
 
-std::vector<Landmark> make_landmarks(const Dataset& data,const Frontend& front,
-    const std::vector<Pose>& poses,int begin,int end,const Options& options) {
-    if(begin<0 || end>static_cast<int>(poses.size()) || end-begin<2 || options.max_tracks<=0)
-        throw std::invalid_argument("invalid landmark window or budget");
-    std::vector<Track> tracks;
-    for(const auto& original:front.tracks) {
-        Track track;track.id=original.id;
-        for(const auto& pixel:original.pixels) if(pixel.frame>=begin && pixel.frame<end) track.pixels.push_back(pixel);
-        if(track.pixels.size()>=2) tracks.push_back(std::move(track));
-    }
-    std::map<std::size_t,RangeObservation> best;
-    for(int frame=begin;frame<end;++frame) {
-        std::vector<Eigen::Vector2d> pixels;std::vector<std::size_t> ids;
-        for(const auto& track:tracks) for(const auto& pixel:track.pixels) if(pixel.frame==frame) {
-            pixels.push_back(pixel.uv);ids.push_back(track.id);
-        }
-        const auto ranges=associate_ranges(data,front.packets,poses,frame,pixels,begin,end,options);
-        for(std::size_t i=0;i<ranges.size();++i) if(ranges[i]) {
-            const auto found=best.find(ids[i]);
-            if(found==best.end() || ranges[i]->sigma<found->second.sigma) best[ids[i]]=*ranges[i];
-        }
-    }
-    std::vector<Landmark> candidates;
-    for(const auto& track:tracks) {
-        std::optional<Eigen::Vector3d> point;
-        const auto found=best.find(track.id);
-        if(found!=best.end()) {
-            const auto& range=found->second;
-            const auto lidar=timed_pose(poses,range.support).compose(data.calibration.body_lidar);
-            point=ray_sphere_point(poses[range.frame].compose(data.calibration.body_camera),range.pixel,
-                data.calibration.K,lidar.translation(),range.range);
-        }
-        if(!point) point=triangulate(track,poses,data.calibration);
-        if(!point || !visible_landmark(*point,track.pixels,poses,data.calibration)) continue;
-        Landmark landmark{track.id,*point,track.pixels,std::nullopt};
-        if(found!=best.end()) landmark.range=found->second;
-        candidates.push_back(std::move(landmark));
-    }
-    // Round-robin cells preserve texture support outside the LiDAR field of view.
-    std::array<std::vector<Landmark>,24> bins;
-    for(auto& landmark:candidates) {
-        const auto uv=landmark.pixels.front().uv;
-        const int cell=std::clamp(static_cast<int>(uv.x()*6/data.calibration.image_width),0,5)+
-            6*std::clamp(static_cast<int>(uv.y()*4/data.calibration.image_height),0,3);
-        bins[cell].push_back(std::move(landmark));
-    }
-    for(auto& bin:bins) std::stable_sort(bin.begin(),bin.end(),[](const Landmark& a,const Landmark& b) {
-        if(a.range.has_value()!=b.range.has_value()) return a.range.has_value();
-        if(a.pixels.size()!=b.pixels.size()) return a.pixels.size()>b.pixels.size();
-        return a.id<b.id;
-    });
-    std::vector<Landmark> result;
-    for(std::size_t rank=0;result.size()<static_cast<std::size_t>(options.max_tracks);++rank) {
-        bool any=false;
-        for(auto& bin:bins) if(rank<bin.size() && result.size()<static_cast<std::size_t>(options.max_tracks)) {
-            result.push_back(std::move(bin[rank]));any=true;
-        }
-        if(!any) break;
-    }
-    return result;
-}
-
-int refresh_ranges(Graph& graph,const Dataset& data,const Frontend& front,const Options& options) {
-    if(graph.begin<0 || graph.end>static_cast<int>(graph.poses.size()) || graph.end-graph.begin<2)
-        throw std::invalid_argument("invalid range refresh window");
-    std::vector<std::optional<RangeObservation>> best(graph.landmarks.size());
-    if(options.use_ranges)for(int frame=graph.begin;frame<graph.end;++frame) {
-        std::vector<Eigen::Vector2d> pixels;std::vector<std::size_t> owners;
-        for(std::size_t index=0;index<graph.landmarks.size();++index)
-            for(const auto& pixel:graph.landmarks[index].pixels)if(pixel.frame==frame) {
-                pixels.push_back(pixel.uv);owners.push_back(index);
-            }
-        const auto associated=associate_ranges(data,front.packets,graph.poses,frame,pixels,graph.begin,graph.end,options);
-        for(std::size_t index=0;index<associated.size();++index)if(associated[index]) {
-            auto& selected=best[owners[index]];
-            if(!selected || associated[index]->sigma<selected->sigma)selected=associated[index];
-        }
-    }
-    // Refresh only the measurement association. Keep optimized points and all
-    // pixel observations, including tracks that no longer have a valid echo.
-    std::set<std::pair<int,std::size_t>> used;
-    int changed=0;
-    for(std::size_t index=0;index<graph.landmarks.size();++index) {
-        auto& previous=graph.landmarks[index].range;const auto& current=best[index];
-        if(current && !used.emplace(current->scan,current->raw_id).second)
-            throw std::logic_error("range refresh produced a duplicate raw echo");
-        if(previous.has_value()!=current.has_value() ||
-           (previous && current && (previous->scan!=current->scan || previous->raw_id!=current->raw_id)))++changed;
-        previous=current;
-    }
-    return changed;
-}
 } // namespace tracking

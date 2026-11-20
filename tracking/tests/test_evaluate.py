@@ -61,6 +61,16 @@ class EvaluationTest(unittest.TestCase):
         self.assertEqual(result["path"]["consecutive_reference_edges"], 1)
         self.assertEqual(report["common_nonanchor_indices"], [2, 5, 6])
 
+    def test_distance_rpe_uses_actual_arc_and_requires_contiguous_coverage(self):
+        ref = self.trajectory("gt.tum", indices=range(30), scale=2)
+        est = self.trajectory("est.tum", indices=[i for i in range(30) if i != 14], scale=2.2)
+        rpe = evaluation.evaluate(est, est, ref, 30)["methods"]["estimate"]["rpe_by_reference_distance_m"]
+        for length, count in [(1, 27), (10, 19), (50, 0)]:
+            self.assertEqual(rpe[str(length)]["scored_segments"], count)
+            if count:
+                self.assertAlmostEqual(rpe[str(length)]["translation_percent"]["mean"], 10)
+                self.assertEqual(rpe[str(length)]["rotation_deg_per_m"]["mean"], 0)
+
     def test_missing_terminal_is_not_substituted(self):
         reference = self.trajectory("reference.tum")
         estimate = self.trajectory("estimate.tum", indices=[0, 1, 2])

@@ -176,13 +176,17 @@ std::vector<RawPoint> read_pcd(const std::filesystem::path& path) {
     return result;
 }
 
+std::vector<RawPoint> Dataset::read_scan(std::size_t frame) const {
+    return read_pcd(directory/"pcd"/filename(pairs.at(frame).index,".pcd"));
+}
+
 Packet Dataset::read(std::size_t frame) const {
     const auto index=pairs.at(frame).index; Packet result;
     const cv::Mat source=cv::imread((directory/"images"/filename(index,".png")).string(),cv::IMREAD_GRAYSCALE);
     if(source.empty() || source.cols!=calibration.width || source.rows!=calibration.height)
         throw std::runtime_error("image missing or inconsistent with calibration");
     cv::resize(source,result.image,cv::Size(calibration.image_width,calibration.image_height),0,0,cv::INTER_AREA);
-    result.points=read_pcd(directory/"pcd"/filename(index,".pcd"));
+    result.points=read_scan(frame);
     return result;
 }
 

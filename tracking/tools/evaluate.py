@@ -126,6 +126,37 @@ def summarize_errors(errors: list[dict]) -> dict:
             "tilt_deg": statistics([item["tilt_deg"] for item in errors])}
 
 
+def distance_rpe(estimate: Trajectory, reference: Trajectory, end: int, matches: dict) -> dict:
+    """Use the first GT endpoint reaching L, normalize by actual traversed length."""
+    edges = np.linalg.norm(np.diff(reference.positions[:end], axis=0), axis=1)
+    arc = np.r_[0., np.cumsum(edges)]
+    missing = np.cumsum([i not in matches for i in range(end)])
+    result = {}
+    for length in (1, 10, 50):
+        starts = np.arange(end)
+        stops = np.searchsorted(arc, arc + length)
+        reachable = stops < end
+        starts, stops = starts[reachable], stops[reachable]
+        eligible = len(starts)
+        complete = np.array([i in matches and missing[j] == missing[i]
+                             for i, j in zip(starts, stops)], dtype=bool)
+        starts, stops = starts[complete], stops[complete]
+        translations, rotations = [], []
+        for i, j in zip(starts, stops):
+            a, b = matches[i], matches[j]
+            re, rg = estimate.rotations[a].T, reference.rotations[i].T
+            te = re @ (estimate.positions[b] - estimate.positions[a])
+            tg = rg @ (reference.positions[j] - reference.positions[i])
+            distance = arc[j] - arc[i]
+            translations.append(100 * np.linalg.norm(te - tg) / distance)
+            rotations.append(rotation_error_deg(re @ estimate.rotations[b],
+                                                rg @ reference.rotations[j]) / distance)
+        result[str(length)] = {"eligible_segments": eligible, "scored_segments": len(starts),
+                               "translation_percent": statistics(translations),
+                               "rotation_deg_per_m": statistics(rotations)}
+    return result
+
+
 def evaluate_method(estimate: Trajectory, reference: Trajectory, end: int) -> tuple[dict, dict]:
     matches = associate(estimate, reference, end)
     indices = sorted(matches)
@@ -168,6 +199,7 @@ def evaluate_method(estimate: Trajectory, reference: Trajectory, end: int) -> tu
               "missing_indices": [i for i in range(end) if i not in matches],
               "unmatched_estimate_rows": len(estimate.time_us) - len(matches),
               "anchor_present": 0 in matches, "metrics": summarize_errors(scored), "path": path,
+              "rpe_by_reference_distance_m": distance_rpe(estimate, reference, end, matches),
               "terminal_error": errors.get(end - 1), "rpe_by_reference_index_gap": relative,
               "per_frame": [{"index": i, "timestamp_s": float(reference.time_us[i] / Decimal(1000000)),
                              "estimate_position_m": estimate.positions[matches[i]].tolist(),

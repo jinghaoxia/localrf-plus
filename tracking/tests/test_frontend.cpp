@@ -247,85 +247,11 @@ void test_association() {
     data.pairs[0].lidar_us=3000000;
     check(!associate_ranges(data,packets,poses,0,{{320,200}},0,3,options)[0],"unsupported future scan must not be clamped to endpoint");
 }
-void test_landmarks() {
-    const auto data=synthetic_data();Options options;Frontend front;
-    front.packets={surface(data.calibration),Packet(),Packet()};
-    const std::vector<Pose> poses={Pose(),Pose(gtsam::Rot3(),Eigen::Vector3d(.1,0,0)),
-        Pose(gtsam::Rot3(),Eigen::Vector3d(.2,0,0))};
-    const Eigen::Vector3d points[]={Eigen::Vector3d(0,0,3),Eigen::Vector3d(2,1,4)};
-    for(std::size_t id=0;id<2;++id) {
-        Track track;track.id=id;
-        for(int frame=0;frame<3;++frame)
-            track.pixels.push_back({frame,project(poses[frame].transformTo(points[id]),data.calibration.K)});
-        front.tracks.push_back(track);
-    }
-    auto landmarks=make_landmarks(data,front,poses,0,3,options);
-    check(landmarks.size()==2,"triangulatable pure visual landmarks must survive outside LiDAR coverage");
-    bool found_range=false,found_visual=false;
-    for(const auto& landmark:landmarks) {
-        check(landmark.point.isApprox(points[landmark.id],1e-7),"ray sphere and pure visual triangulation must preserve metric coordinates");
-        if(landmark.id==0) found_range=landmark.range.has_value();
-        if(landmark.id==1) found_visual=!landmark.range.has_value();
-    }
-    check(found_range && found_visual,"landmark range provenance");
-    const auto clipped=make_landmarks(data,front,poses,1,3,options);
-    check(clipped.size()==2,"active-window clipping preserves pure visual tracks");
-    for(const auto& landmark:clipped)
-        check(!landmark.range && landmark.pixels.front().frame==1,"old observations and ranges must not leak into active window");
-    const std::vector<Pose> static_poses(3);
-    Frontend zero_parallax;zero_parallax.packets.resize(3);
-    zero_parallax.tracks={{0,{{0,Eigen::Vector2d(400,220)},{1,Eigen::Vector2d(400,220)}}}};
-    check(make_landmarks(data,zero_parallax,static_poses,0,3,options).empty(),"zero-parallax visual tracks must not invent a metric point");
-}
-void test_range_refresh() {
-    auto data=synthetic_data();data.pairs[0].lidar_us=1250000;
-    Options options;Frontend front;front.packets={surface(data.calibration),Packet(),Packet()};
-    Graph graph;graph.begin=0;graph.end=3;graph.calibration=data.calibration;graph.poses.resize(3);
-    const std::vector<Pixel> pixels={{0,{320,200}},{1,{320,200}},{2,{320,200}}};
-    // These are optimized point values, deliberately different from a fresh
-    // ray-sphere initializer. Reassociation must never replace them.
-    graph.landmarks={{71,{.12,-.02,3.07},pixels,std::nullopt},
-                     {91,{-.08,.03,3.12},pixels,std::nullopt}};
-    const auto original=graph.landmarks;
-    check(refresh_ranges(graph,data,front,options)==1,"refresh must assign an echo only once across competing tracks");
-    check(graph.landmarks[0].range && graph.landmarks[0].range->raw_id==0 && !graph.landmarks[1].range,
-          "refresh must preserve unique raw echo ownership");
-    check(refresh_ranges(graph,data,front,options)==0,"unchanged ownership is not a changed association");
-    const auto old=*graph.landmarks[0].range;
-    graph.poses[1]=Pose(gtsam::Rot3(),Eigen::Vector3d(.18,0,0));
-    check(!range_domain_valid(old,graph.poses,data.calibration,options),"synthetic motion must invalidate the old echo domain");
-    check(refresh_ranges(graph,data,front,options)==1,"changed asynchronous geometry must refresh the echo owner");
-    check(graph.landmarks[0].range && graph.landmarks[0].range->raw_id==4 &&
-          range_domain_valid(*graph.landmarks[0].range,graph.poses,data.calibration,options),
-          "refresh must replace a stale echo with the newly supported owner");
-    graph.poses[1]=Pose(gtsam::Rot3(),Eigen::Vector3d(1.,0,0));
-    check(refresh_ranges(graph,data,front,options)==1 && !graph.landmarks[0].range,
-          "no new nearby echo must remove only the stale range");
-    graph.poses[1]=Pose();
-    check(refresh_ranges(graph,data,front,options)==1 && graph.landmarks[0].range,
-          "a track without range must regain a valid measurement when supported");
-    front.packets[2]=surface(data.calibration);
-    check(refresh_ranges(graph,data,front,options)==1 && graph.landmarks[0].range->scan==2,
-          "refresh must select the lower-sigma observation across frames");
-    options.use_ranges=false;
-    check(refresh_ranges(graph,data,front,options)==1 && !graph.landmarks[0].range && !graph.landmarks[1].range,
-          "disabled ranges must remove all range associations");
-    check(refresh_ranges(graph,data,front,options)==0,"disabled empty ranges must be stable");
-    check(graph.landmarks.size()==original.size(),"range refresh must not drop visual tracks");
-    for(std::size_t index=0;index<original.size();++index) {
-        check(graph.landmarks[index].id==original[index].id &&
-              graph.landmarks[index].point.isApprox(original[index].point,0.),"range refresh must preserve optimized landmark identity and coordinates");
-        check(graph.landmarks[index].pixels.size()==original[index].pixels.size(),"range refresh must preserve every visual observation");
-        for(std::size_t j=0;j<original[index].pixels.size();++j)
-            check(graph.landmarks[index].pixels[j].frame==original[index].pixels[j].frame &&
-                  graph.landmarks[index].pixels[j].uv.isApprox(original[index].pixels[j].uv,0.),"range refresh must not alter pixels");
-    }
-}
 } // namespace
 int main() {
     try {
         TemporaryDirectory temporary;
-        test_pcd(temporary.path);test_dataset(temporary.path);test_pnp_time_gap(temporary.path/"gap");test_guide_car();test_association();test_window_history_geometry();test_landmarks();test_range_refresh();
+        test_pcd(temporary.path);test_dataset(temporary.path);test_pnp_time_gap(temporary.path/"gap");test_guide_car();test_association();test_window_history_geometry();
         std::cout<<"frontend and data tests passed\n";
         return 0;
     } catch(const std::exception& error) {

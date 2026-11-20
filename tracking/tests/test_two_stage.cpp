@@ -1,5 +1,6 @@
 #include "tracking/two_stage.hpp"
 #include <yaml-cpp/yaml.h>
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -89,9 +90,13 @@ void check_window(const std::filesystem::path &out) {
                 t.pixels.push_back({i, project(truth(.5 * i).compose(c.body_camera).transformTo(world), c.K)});
             front.tracks.push_back(t);
         }
-    require(run_two_stage(data, front, out) == 3, "final empty scan must be diagnostic only");
+    ScanOptions rolling;
+    rolling.rolling_startup = true;
+    require(run_two_stage(data, front, out, rolling) == 3, "final empty scan must be diagnostic only");
     const auto s = YAML::LoadFile((out / "summary.yaml").string());
     require(s["exported_frames"].as<int>() == 7, "valid scans must register with and without XY");
+    require(s["map_startup_end_frame"].as<int>() == 6,
+            "switch at the first registered keyframe motion from the anchor");
     require(s["visual_xy_frames"].as<int>() == 4 && s["visual_plane_refined_frames"].as<int>() == 4,
             "bidirectional reprojection and plane refinement must pass on observed pairs only");
     std::ifstream stats(out / "two_stage.csv");
@@ -101,7 +106,7 @@ void check_window(const std::filesystem::path &out) {
         const auto v = fields(row);
         int i = std::stoi(v[0]);
         require(std::stoi(v[9]) <= 4 && std::stoi(v[10]) == std::min(i, 4),
-                "history exceeds five-frame window");
+                "roll the registered startup window through the first keyframe");
         if (i == 6)
             require(v[9] == "2", "old successful frames must expire across observation gaps");
         if (i == 2 || i == 3)
@@ -121,162 +126,86 @@ void check_window(const std::filesystem::path &out) {
         ++frame;
     }
     require(frame == 7, "prediction leaked into main trajectory");
+    // A small patch still supplies image depths, but has too few scan voxels to register.
+    Frontend patch = front;
+    for (int i : {2, 3, 5}) {
+        auto &points = patch.packets[i].points;
+        points.erase(std::remove_if(points.begin(), points.end(), [](const RawPoint &p) {
+            return std::abs(p.xyz.x()) > 4. || std::abs(p.xyz.y()) > 3.;
+        }), points.end());
+    }
+    const auto visual_recovery = out / "visual_recovery";
+    std::filesystem::create_directory(visual_recovery);
+    require(run_two_stage(data, patch, visual_recovery, rolling) == 3, "sparse scans must be rejected");
+    std::ifstream patch_stats(visual_recovery / "two_stage.csv");
+    std::getline(patch_stats, row);
+    for (int i = 1; i < 8; ++i) {
+        require(bool(std::getline(patch_stats, row)), "missing recovery status");
+        const auto v = fields(row);
+        require((v[12] == "registered") == (i == 1 || i == 4 || i == 6), "unexpected scan recovery");
+        require(v.back() == (i == 4 ? "1" : "0"), "only the first recovery after consecutive rejections uses visual rotation");
+    }
     // A single horizontal surface supplies roll and pitch, with free yaw.
     for (auto &packet : front.packets)
         if (!packet.points.empty()) packet.points.resize(131 * 101);
     const auto flat=out/"flat";
     std::filesystem::create_directory(flat);
-    require(run_two_stage(data,front,flat,true)==3, "empty end scan stays unavailable");
-    std::ifstream attempts(flat/"scan_attempts.csv");
-    std::getline(attempts,row);
-    bool active=false;
-    while(std::getline(attempts,row)) {
-        const auto v=fields(row);
-        const int i=std::stoi(v[0]);
-        const double info=std::stod(v[8]);
-        if (!front.initialized[i]) require(info==0., "a prediction cannot enable visual yaw");
-        active=active || info>0.;
+    require(run_two_stage(data,front,flat)==3, "empty end scan stays unavailable");
+    // The joint yaw measurement must leave the full visual estimator unchanged.
+    ScanOptions joint;
+    joint.projected = false;
+    const auto alternative = out/"joint_heading";
+    std::filesystem::create_directory(alternative);
+    require(run_two_stage(data,front,alternative,joint)==3, "joint heading must respect the missing final scan");
+    std::ifstream before(flat/"visual_trajectory.tum"), after(alternative/"visual_trajectory.tum");
+    std::string other;
+    while (std::getline(before,row))
+        require(bool(std::getline(after,other)) && row==other, "heading choice changed the full visual fit");
+    require(!std::getline(after,other), "visual trajectory length changed");
+    std::ifstream scan_log(alternative/"scan_attempts.csv");
+    std::getline(scan_log,row);
+    bool used = false;
+    while (std::getline(scan_log,row)) {
+        const auto v = fields(row);
+        used |= v.back()=="pnp";
+        if (v[0]=="2" || v[0]=="3" || v[0]=="7")
+            require(v.back()=="inactive", "unobserved yaw supplied a measurement");
     }
-    require(active,"observed motion on a horizontal plane must enable visual yaw");
+    require(used, "flat ground must activate the joint heading measurement");
+    // Four consecutive empty scans must not expire the registered map. With
+    // no visual seeds a flat map can update height and tilt only.
+    Dataset stationary = data;
+    Frontend gap;
+    gap.packets.resize(8);
+    gap.initial.resize(8);
+    gap.initialized.assign(8,false);
+    gap.pnp_stats.resize(8);
+    for (int i : {0,1,6,7}) gap.packets[i] = front.packets[0];
+    const auto recovery = out/"recovery";
+    std::filesystem::create_directory(recovery);
+    ScanOptions options;
+    options.map_radius = 0.;
+    require(run_two_stage(stationary,gap,recovery,options)==3,"missing scans must be omitted");
+    std::ifstream status(recovery/"status.csv");
+    std::ifstream gap_stats(recovery/"two_stage.csv");
+    std::getline(gap_stats, row);
+    std::getline(status,row);
+    for (int i=0;i<8;++i) {
+        require(bool(std::getline(status,row)), "missing status");
+        if (i>=2 && i<=5) require(fields(row)[1]=="unavailable", "empty scan registered");
+        if (i>=6) require(fields(row)[1]=="registered", "recovery lost the last valid map");
+        if (i > 0) {
+            require(bool(std::getline(gap_stats, row)) && fields(row).back() == "0",
+                    "a recovery without measured visual motion must keep the scan increment");
+        }
+    }
+    std::ifstream states(recovery/"trajectory.tum");
+    double t,x,y,z,qx,qy,qz,qw;
+    while (states>>t>>x>>y>>z>>qx>>qy>>qz>>qw)
+        require(std::hypot(x,y)<1e-6 && std::abs(qz)<1e-6,
+                "a flat map must retain the horizontal prediction");
 }
 
-void check_gap_retry(const std::filesystem::path &root, int gap_us, bool initialized,
-                     bool valid_pnp_seed, bool expect_retry) {
-    Dataset data;
-    data.pairs = {{0,0,0},{1,gap_us,gap_us}};
-    data.calibration.K << 320,0,320,0,320,200,0,0,1;
-    Frontend front;
-    const Pose step(gtsam::Rot3(), Eigen::Vector3d(0,0,2.5));
-    front.initial = {Pose(),valid_pnp_seed ? step : Pose()};
-    front.initialized = {true,initialized};
-    front.pnp_stats.resize(2);
-    front.packets.resize(2);
-    // The two planes do not overlap from the constant-pose prediction. The
-    // PnP seed places them at the same height; there are no visual XY rows.
-    for (int x=-55; x<=55; ++x)
-        for (int y=-45; y<=45; ++y) {
-            const Eigen::Vector3d p(.25*x,.25*y,7.);
-            const auto id=front.packets[0].points.size();
-            front.packets[0].points.push_back({id,p});
-            front.packets[1].points.push_back({id,step.transformTo(p)});
-        }
-    const bool accepted=expect_retry && valid_pnp_seed;
-    require(run_two_stage(data,front,root,true,true)==(accepted ? 0 : 3),
-            "only a verified second registration may export a long-gap pose");
-    std::ifstream attempts(root/"scan_attempts.csv");
-    std::string row;
-    std::getline(attempts,row);
-    std::getline(attempts,row);
-    require(fields(row).back()=="prediction" && fields(row)[2]=="0","prediction must be tried first");
-    require(bool(std::getline(attempts,row))==expect_retry,"unexpected PnP retry count");
-    if (expect_retry) {
-        const auto v=fields(row);
-        require(v.back()=="metric_pnp" && std::stod(v[8])==0. && (v[2]=="1")==accepted,
-                "PnP retry seeds scan geometry without enabling a visual factor");
-    }
-}
-void check_tilt_retry(const std::filesystem::path &dir, bool supply_cloud) {
-    Dataset data;
-    data.pairs={{0,0,0},{1,500000,500000},{2,4500000,4500000}};
-    data.calibration.body_lidar=Pose(gtsam::Rot3::Rz(.2),Eigen::Vector3d(.35,.1,.25));
-    Frontend front;
-    front.initial.resize(3); front.initialized={true,false,false};
-    front.pnp_stats.resize(3); front.packets.resize(3);
-    // The second scan pitches 2 degrees. Four seconds later the pitch is 3
-    // degrees, while constant angular velocity predicts 18 degrees.
-    for(int i=0;i<3;++i) {
-        if(i==2 && !supply_cloud) continue;
-        const Pose body(gtsam::Rot3::Ry((i==0 ? 0. : i==1 ? 2. : 3.)*M_PI/180.),Eigen::Vector3d::Zero());
-        const Pose sensor=body.compose(data.calibration.body_lidar);
-        for(int x=-55;x<=55;++x) for(int y=-45;y<=45;++y) {
-            const Eigen::Vector3d p(.25*x,.25*y,7.);
-            auto& points=front.packets[i].points;
-            points.push_back({points.size(),sensor.transformTo(p)});
-        }
-    }
-    const int rc=run_two_stage(data,front,dir,true,true,true);
-    require(rc==(supply_cloud ? 0 : 3),"tilt seed requires an accepted scan fit");
-    std::ifstream attempts(dir/"scan_attempts.csv");
-    std::string row; bool tried=false, rejected=false;
-    while(std::getline(attempts,row)) {
-        const auto v=fields(row);
-        if(v[0]!="2") continue;
-        if(v.back()=="prediction") rejected=v[2]=="0";
-        if(v.back()=="previous_tilt") {
-            tried=true;
-            require(rejected && (v[2]=="1")==supply_cloud && std::stod(v[8])==0.,
-                    "recovery must use scan evidence only, after rejection");
-        }
-    }
-    require(tried,"missing independent tilt retry when PnP is unavailable");
-    if(supply_cloud) {
-        std::ifstream estimates(dir/"trajectory.tum");
-        double stamp,x,y,z,qx,qy,qz,qw;
-        bool recovered=false;
-        while(estimates>>stamp>>x>>y>>z>>qx>>qy>>qz>>qw) if(stamp==4.5) {
-            const auto rotation=gtsam::Rot3::Quaternion(qw,qx,qy,qz);
-            recovered=std::abs(rotation.pitch()*180./M_PI-3.)<.15;
-        }
-        require(recovered,"ICP must recover measured pitch, not freeze the previous orientation");
-    }
-}
-void check_tilt_height_fit(const std::filesystem::path &dir) {
-    Dataset data;
-    data.pairs = {{0,0,0},{1,500000,500000},{2,3000000,3000000}};
-    const Pose ext(gtsam::Rot3::Rz(.2),Eigen::Vector3d(.65,-.25,.35));
-    data.calibration.body_lidar = ext;
-    const Pose previous(gtsam::Rot3::Ry(.009),Eigen::Vector3d::Zero());
-    const Pose current = previous.compose(Pose(gtsam::Rot3::RzRyRx(.008,.012,.12),
-                                               Eigen::Vector3d(0.,0.,.025)));
-    Frontend front;
-    front.initial.resize(3);
-    front.initialized = {true,false,false};
-    front.pnp_stats.resize(3);
-    for (const auto &body : {Pose(),previous,current}) {
-        const Pose sensor = body.compose(ext);
-        auto &packet = front.packets.emplace_back();
-        auto surface = [&](double x,double y,double z) {
-            packet.points.push_back({packet.points.size(),sensor.transformTo(Eigen::Vector3d(x,y,z))});
-        };
-        for (int x=-65; x<=65; ++x)
-            for (int y=-45; y<=45; ++y)
-                surface(.22*x,.22*y,-1.3);
-        // A short vertical wall makes a large heading update observable.
-        for (int x=-20; x<=20; ++x)
-            for (int z=0; z<=15; ++z)
-                surface(.22*x,6.,.22*z);
-    }
-    require(run_two_stage(data,front,dir,true,true,true,true)==0,"partial fit must recover the gap");
-    std::ifstream attempts(dir/"scan_attempts.csv");
-    std::string row;
-    bool rejected=false, recovered=false;
-    while (std::getline(attempts,row)) {
-        const auto v=fields(row);
-        if (v[0]!="2") continue;
-        if (v.back()=="previous_tilt") rejected=v[3]=="oversize_step";
-        if (v.back()=="previous_tilt_height_fit") recovered=rejected && v[2]=="1";
-    }
-    require(recovered,"partial fit must follow oversized tilt retry");
-    std::ifstream estimates(dir/"trajectory.tum");
-    double t,x,y,z,qx,qy,qz,qw;
-    std::vector<Pose> poses;
-    while (estimates>>t>>x>>y>>z>>qx>>qy>>qz>>qw)
-        poses.emplace_back(gtsam::Rot3::Quaternion(qw,qx,qy,qz),Eigen::Vector3d(x,y,z));
-    // Synchronous scans, 5x extrapolation of the previous lidar increment.
-    const Pose lidar1=poses[1].compose(ext);
-    const Pose prediction=lidar1.compose(Pose::Expmap(5.*Pose::Logmap(ext.between(lidar1)))).compose(ext.inverse());
-    const Pose seed=poses[1].between(prediction), fitted=poses[1].between(poses[2]);
-    require(std::abs(seed.rotation().yaw()-fitted.rotation().yaw())<1e-7 &&
-            (seed.translation()-fitted.translation()).head<2>().norm()<1e-7,
-            "partial fit must preserve predicted body heading and horizontal origin with a lever arm");
-    const auto expected=previous.between(current);
-    // Horizontal motion along the wall is weakly constrained. At fixed X/Y
-    // on a pitched body the horizontal ground measures world vertical height.
-    const double ground_height=(poses[1].rotation()*fitted.translation()).z();
-    require((fitted.rotation().rpy()-expected.rotation().rpy()).head<2>().norm()<.004 &&
-            std::abs(ground_height-(current.translation()-previous.translation()).z())<.01,
-            "ground planes must recover tilt and height");
-}
 } // namespace
 int main() {
     const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -286,19 +215,6 @@ int main() {
     try {
         check_yaw_geometry();
         check_window(dir);
-        std::filesystem::create_directory(dir/"tilt_height");
-        check_tilt_height_fit(dir/"tilt_height");
-        for (const char *name : {"gap","short","missing","bad"})
-            std::filesystem::create_directory(dir/name);
-        check_gap_retry(dir/"gap",2000000,true,true,true);
-        check_gap_retry(dir/"short",1000000,true,true,false);
-        check_gap_retry(dir/"missing",2000000,false,true,false);
-        check_gap_retry(dir/"bad",2000000,true,false,true);
-        for(bool cloud:{false,true}) {
-            const auto trial=dir/(cloud ? "tilt" : "tilt_no_cloud");
-            std::filesystem::create_directory(trial);
-            check_tilt_retry(trial,cloud);
-        }
         std::filesystem::remove_all(dir);
     } catch (const std::exception &e) {
         std::cerr << e.what() << " (" << dir << ")\n";

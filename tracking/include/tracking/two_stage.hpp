@@ -12,8 +12,13 @@ bool heading(const gtsam::Rot3 &previous, const gtsam::Rot3 &current,
 double conditional_ratio(const Mat6 &scan_h, const Eigen::Vector3d &yaw_jacobian,
                          const gtsam::Rot3 &previous, double &reference);
 } // namespace scan_yaw
-// The shared frontend has already produced the cached PnP seeds and LK tracks.
-int run_two_stage(const Dataset &, const Frontend &, const std::filesystem::path &out,
-                  bool visual_yaw = false, bool gap_pnp_retry = false, bool gap_tilt_retry = false,
-                  bool gap_tilt_height_fit = false);
+struct ScanOptions {
+    static constexpr int startup_scans = 4; // Includes the frame-zero anchor.
+    double map_radius = 25.;
+    bool projected = true;
+    bool rolling_startup = false;
+    bool pnp_heading = true; // Applies only to the weak-yaw factor of the joint solver.
+};
+int run_two_stage(const Dataset &, Frontend &, const std::filesystem::path &out,
+                  const ScanOptions &options = {});
 } // namespace tracking

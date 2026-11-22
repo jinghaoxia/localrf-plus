@@ -19,7 +19,7 @@ int main(int argc, char **argv) {
             std::cout << "tracking_cli --dataset-dir DIR --end N --out NEW_DIR [--mode two-stage]\n"
                       << "  --map-radius METRES (25 by default, 0 uses last four registered scans)\n"
                       << "  --map-startup anchor|rolling4 (positive radius, default anchor)\n"
-                      << "  --scan-solver projected|joint --pnp-guide-car-filter 0|1\n"
+                      << "  --scan-solver projected|joint\n"
                       << "  --yaw-target visual|pnp (joint solver, default pnp)\n"
                       << "  --window 5 --pnp-window-fallback 1 --max-features N --seed N\n";
             return 0;
@@ -38,7 +38,6 @@ int main(int argc, char **argv) {
             explicit_joint_heading = true;
         }
         else if (a == "--scan-solver" && (v == "projected" || v == "joint")) scan.projected = v == "projected";
-        else if (a == "--pnp-guide-car-filter" && (v == "0" || v == "1")) options.pnp_guide_car_filter = v == "1";
         else if ((a == "--window" && v == "5") || (a == "--pnp-window-fallback" && v == "1") ||
                  (a == "--mode" && v == "two-stage")) continue;
         else throw std::invalid_argument("unsupported option or value: " + a + " " + v);
@@ -61,34 +60,27 @@ int main(int argc, char **argv) {
     manifest["seed"] = options.seed;
     manifest["max_features"] = options.max_features;
     manifest["pnp_window_fallback"] = true;
-    manifest["pnp_guide_car_filter"] = options.pnp_guide_car_filter;
     manifest["map_radius_m"] = scan.map_radius;
     if (scan.map_radius > 0. && scan.rolling_startup)
         manifest["map_startup_registered_window"] = ScanOptions::startup_scans;
     manifest["scan_solver"] = scan.projected ? "projected" : "joint";
     if (!scan.projected) manifest["yaw_target"] = scan.pnp_heading ? "pnp" : "visual";
+    manifest["mask_free_pnp"] = true;
+    manifest["scan_lateral_constraint"] = !scan.projected;
+    manifest["scan_rotation_limit_deg"] = 5;
+    manifest["long_gap_rotation_limit_deg"] = 10;
     manifest["gt_read"] = false;
     manifest["coordinates"] = "image-time T_world_body, frame 0 identity, metres, xyzw";
     std::ofstream(out/"manifest.yaml") << manifest << '\n';
     auto frontend = build_frontend(data, options, false, true);
     write_tum(out/"initial.tum", data, frontend.initial);
-    if(options.pnp_guide_car_filter) {
-        std::ofstream masks(out/"guide_car.csv");
-        masks<<"frame,count,raw_ids\n";
-        for(std::size_t i=0;i<frontend.packets.size();++i) {
-            const auto& ids=frontend.packets[i].pnp_excluded_ids;
-            masks<<i<<','<<ids.size()<<',';
-            for(std::size_t j=0;j<ids.size();++j) masks<<(j?" ":"")<<ids[j];
-            masks<<'\n';
-        }
-    }
     std::ofstream pixels(out/"pixels.csv"),front(out/"frontend.csv");
     pixels<<"track,frame,u,v\n"<<std::setprecision(17);
     for(const auto& t:frontend.tracks)for(const auto& p:t.pixels)pixels<<t.id<<','<<p.frame<<','<<p.uv.x()<<','<<p.uv.y()<<'\n';
     front<<"frame,initialized,pnp_inliers,tracked,direct_time_supported,direct_projected,direct_associated,direct_candidates,history_candidates,used_history\n";
     for(std::size_t i=0;i<frontend.initial.size();++i) {
         const auto& s=frontend.pnp_stats[i];
-        front<<i<<','<<frontend.initialized[i]<<','<<frontend.pnp_inliers[i]<<','<<s.tracked<<','
+        front<<i<<','<<static_cast<int>(frontend.initialized[i])<<','<<frontend.pnp_inliers[i]<<','<<s.tracked<<','
              <<s.direct.time_supported<<','<<s.direct.projected<<','<<s.direct.associated<<','<<s.direct_candidates<<','
              <<s.history_candidates<<','<<s.used_history<<'\n';
     }

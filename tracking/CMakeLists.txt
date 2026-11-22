@@ -1,25 +1,24 @@
 cmake_minimum_required(VERSION 3.16)
 project(directional_tracking LANGUAGES CXX)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-find_path(EIGEN_INCLUDE_DIR Eigen/Core PATH_SUFFIXES eigen3 REQUIRED)
-find_path(GTSAM_INCLUDE_DIR gtsam/geometry/Pose3.h REQUIRED)
-find_path(OPENCV_INCLUDE_DIR opencv2/core.hpp PATH_SUFFIXES opencv4 REQUIRED)
-find_path(YAML_INCLUDE_DIR yaml-cpp/yaml.h REQUIRED)
-find_library(GTSAM_LIBRARY gtsam REQUIRED)
-find_library(YAML_LIBRARY yaml-cpp REQUIRED)
-set(TRACKING_LIBS ${GTSAM_LIBRARY} ${YAML_LIBRARY})
-foreach(component core imgproc imgcodecs video calib3d features2d flann)
-  find_library(OPENCV_${component} opencv_${component} REQUIRED)
-  list(APPEND TRACKING_LIBS ${OPENCV_${component}})
-endforeach()
-add_library(tracking_core src/geometry.cpp src/data.cpp src/guide_car.cpp src/frontend.cpp
-  src/two_stage.cpp)
-target_include_directories(tracking_core PUBLIC include ${EIGEN_INCLUDE_DIR}
-  ${GTSAM_INCLUDE_DIR} ${OPENCV_INCLUDE_DIR} ${YAML_INCLUDE_DIR})
-target_link_libraries(tracking_core PUBLIC ${TRACKING_LIBS})
-get_filename_component(TRACKING_LIBRARY_DIR "${GTSAM_LIBRARY}" DIRECTORY)
-target_link_options(tracking_core PUBLIC "-Wl,-rpath-link,${TRACKING_LIBRARY_DIR}" "-Wl,-rpath-link,${TRACKING_LIBRARY_DIR}/openblas-pthread")
+
+find_package(Eigen3 3.3 REQUIRED NO_MODULE)
+find_package(GTSAM 4.2 REQUIRED)
+find_package(OpenCV 4 REQUIRED COMPONENTS core imgproc imgcodecs video calib3d features2d flann)
+find_package(yaml-cpp REQUIRED)
+
+add_library(tracking_core src/geometry.cpp src/data.cpp src/frontend.cpp
+  src/two_stage.cpp src/pnp_motion.cpp)
+target_include_directories(tracking_core PUBLIC include)
+target_link_libraries(tracking_core PUBLIC Eigen3::Eigen gtsam yaml-cpp::yaml-cpp ${OpenCV_LIBS})
+# 与原工程一致：将 gtsam 所在目录加入 rpath-link
+target_link_options(tracking_core PUBLIC "-Wl,-rpath-link,$<TARGET_FILE_DIR:gtsam>")
+set(TRACKING_MOTION_PYTHON "${CMAKE_CURRENT_SOURCE_DIR}/../.venv/bin/python" CACHE FILEPATH "Python with NumPy, SciPy and OpenCV for motion correction")
+target_compile_definitions(tracking_core PRIVATE
+  TRACKING_PYTHON="${TRACKING_MOTION_PYTHON}"
+  TRACKING_PNP_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/tools/pnp_motion.py")
 target_compile_options(tracking_core PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(tracking_cli apps/track.cpp)
 target_link_libraries(tracking_cli PRIVATE tracking_core)

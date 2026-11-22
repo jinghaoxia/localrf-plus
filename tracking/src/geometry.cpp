@@ -1,3 +1,11 @@
+/**
+ * @file geometry.cpp
+ * @author jinghao
+ * @brief
+ * @date 2026-11-22
+ * @copyright Copyright (c) 2026
+ *
+ */
 #include "tracking/core.hpp"
 #include <algorithm>
 #include <Eigen/LU>

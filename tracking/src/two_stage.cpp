@@ -613,6 +613,15 @@ Fit register_scan(int frame, int attempt, const Cloud &source, const Cloud &targ
             model.h.noalias() += j.transpose() * j;
             model.g.noalias() += j.transpose() * e;
         }
+        if (!use_xy && !projected) {
+            const V3 lever = fit.pose.rotation() * lidar_to_body;
+            const auto left = previous_body.rotation().matrix().col(1).eval();
+            const double weight = .04 / (.005 * std::max(1., scan_dt / .5));
+            const double error = weight * left.dot(fit.pose.translation()+lever-previous_body.translation());
+            const Eigen::Matrix<double,1,6> row = weight * left.transpose() * rigid_jacobian(lever);
+            model.h.noalias() += row.transpose()*row;
+            model.g.noalias() += row.transpose()*error;
+        }
         const double damping = 1e-6 * std::max(1., model.h.trace() / 6);
         Vec6 step;
         if (projected) {
@@ -706,7 +715,7 @@ int run_two_stage(const Dataset &data, Frontend &front, const std::filesystem::p
     std::vector<Pose> image(n), visual(n);
     Pose previous_scan = ext, last_scan_increment, world_from_scan_anchor;
     double last_scan_dt = .5;
-    std::vector<bool> registered(n, false);
+    std::vector<std::uint8_t> registered(n, false);
     registered[0] = true;
     int count = 1;
     int last_registered_frame = 0;
@@ -801,9 +810,10 @@ int run_two_stage(const Dataset &data, Frontend &front, const std::filesystem::p
         if (front.streamed) std::vector<RawPoint>().swap(front.packets[i-1].points);
         previous_scan = scan;
         registered[i] = fit.accepted;
-        status << i << ',' << (fit.accepted ? "registered" : "unavailable") << ',' << front.initialized[i]
+        const int frontend_initialized = front.initialized[i];
+        status << i << ',' << (fit.accepted ? "registered" : "unavailable") << ',' << frontend_initialized
                << '\n';
-        stats << i << ',' << std::max(0, i - 4) << ',' << front.initialized[i] << ','
+        stats << i << ',' << std::max(0, i - 4) << ',' << frontend_initialized << ','
               << front.pnp_stats[i].used_history << ',' << v.forward << ',' << v.backward << ',' << v.observed
               << ',' << v.refined << ',' << v.reason << ',' << vcount << ',' << scount << ',' << attempt << ','
               << fit.reason << ',' << fit.pairs << ',' << fit.ratio << ',' << fit.rmse << ','

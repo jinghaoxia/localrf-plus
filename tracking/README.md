@@ -29,7 +29,9 @@ cmake --build tracking/build/directional -j 2
 ctest --test-dir tracking/build/directional --output-on-failure
 ```
 
-本机依赖暂存 `/tmp/localrf-tracking-deps/prefix/usr`；配置时增加 `-DCMAKE_PREFIX_PATH=/tmp/localrf-tracking-deps/prefix/usr`，运行前设置：
+若 GTSAM 安装在 `~/.local`，配置时可用 `-DGTSAM_DIR="$HOME/.local/lib/cmake/GTSAM"`，运行 CTest 和 CLI 前将 `$HOME/.local/lib` 加入 `LD_LIBRARY_PATH`。
+
+使用历史实验的临时依赖目录时，配置增加 `-DCMAKE_PREFIX_PATH=/tmp/localrf-tracking-deps/prefix/usr`，运行前设置：
 
 ```bash
 export LD_LIBRARY_PATH=/tmp/localrf-tracking-deps/prefix/usr/lib/x86_64-linux-gnu:/tmp/localrf-tracking-deps/prefix/usr/lib/x86_64-linux-gnu/openblas-pthread
@@ -40,7 +42,7 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
 ## 短序列与消融
 
-输入只读：`images/`、`pcd/`、`meta/pairs.csv`、`meta/calib.yaml`。`--end` 右端不包含，输出必须为新目录。
+输入只读：`images/`、`pcd/`、`meta/pairs.csv`、`meta/calib.yaml`。`pairs.csv` 使用 LF 换行。`--end` 右端不包含，输出必须为新目录。
 
 ```bash
 tracking/build/directional/tracking_cli \
@@ -96,7 +98,7 @@ tracking/build/directional/tracking_cli --dataset-dir ./211 --end 31 \
 
 两阶段模式可加 `--weak-scan-visual-yaw 1` 试验视觉相对航向因子，默认值为 0。视觉运动通过第一阶段检查后，按相机和扫描的实际时间间隔换算到扫描时刻。令 $H$ 为每次配准尝试首次关联的点到面 IRLS 矩阵，$J_\psi$ 为上一载体系中相对航向对当前位姿的导数。航向曲率取 $I_\psi=\min_{J_\psi d=1}d^\top H d$，另取绕上一载体系 X、Y 轴的平均扫描曲率 $I_{xy}$。当 $I_\psi/I_{xy}<10^{-3}$ 时，在该次尝试中加入包角后的航向差，信息权重固定为 $10^{-2}I_{xy}$。这两个比值是第一版的实验参数。`scan_attempts.csv` 的 `conditional_yaw_ratio` 和 `yaw_factor_information` 分别记录几何比值和实际权重，权重为零表示此次未加入因子。
 
-两阶段模式可用 `--pnp-guide-car-filter 1` 在米制深度关联前排除引导车候选回波，默认关闭。检测在当前扫描的载体系前方 2–12 m、横向 ±2.5 m 内工作。每米纵向分带用两侧地面高度中位数估计横坡，从高出局部地面 0.30 m 的点中提取连通区域，按尺寸、高度和回波数选出一个候选，再扩展到同一轮廓内高出地面 0.10 m 的回波。缺少两侧地面支撑的分带不作检测。该方法按几何外形筛选，静态物体也可满足条件。原始点 ID 在关联前排除，缓存只接收通过关联和 PnP 检验的测距。视觉精修和扫描配准继续使用原始扫描。启用后 `guide_car.csv` 保存每帧剔除点数和原始点 ID，可与人工标记逐点对照。
+CLI 的前端启用逐帧释放。每次更新完成后释放上一帧的图像与点云，保留帧索引、特征轨迹和位姿初值。两阶段估计按帧重新读取扫描。
 
 两阶段模式还可使用 `--gap-pnp-retry 1`。当扫描间隔大于 1 秒、米制 PnP 初始化成功、视觉精修因像素支撑不足跳过且首次扫描配准失败时，以 PnP 相对运动换算出的扫描位姿重试一次。该次重试只优化点到面残差，并使用原有的扫描准入条件。启用后 `scan_attempts.csv` 增加 `seed_source` 列，`metric_pnp` 标识这类重试。默认值为 0。
 
@@ -141,3 +143,15 @@ tracking/build/directional/tracking_cli --dataset-dir ./211 --end 31 \
 因果序列评价用 `tracking/tools/evaluate.py --initial .../initial.tum --estimate .../trajectory.tum --reference .../meta/gt_tum.txt --end 31 --out .../evaluation.json`。GT 仅显式离线评价读取；更小残差、更平滑、更多导出帧都不能代替真实误差改善。
 
 源码：`data.cpp` 数据、`geometry.cpp` 坐标/时间、`frontend.cpp` 像素/米制初始化、`motion_constraint.cpp` 视觉运动压缩、`scan_constraint.cpp` 直接 ICP、`factors.cpp` 因子与消元、`solver.cpp` 来源处理与方向求解、`apps/track.cpp` 唯一估计入口。
+
+
+### 2026-11-20 完整序列基线
+
+主程序内置逐帧 PnP 假静止修正。C++ 自动管理 Python 求解进程，
+复用历史实验的双运动留出验证与网格采样；输入为当前标定、3D–2D 对应和轨迹编号。
+联合扫描求解在视觉 XY 缺失时使用机体系横移零均值软约束，
+权重为 $8/\max(1,\Delta t/0.5)$。普通及长间隔旋转修正上限分别为 5°、10°。
+
+构建参数 `TRACKING_MOTION_PYTHON` 默认指向仓库的 `.venv/bin/python`，
+需要 NumPy、SciPy 和 OpenCV。运行直接使用 `tracking_cli`，
+无需加载日志目录中的脚本或手动建立通信管道。
